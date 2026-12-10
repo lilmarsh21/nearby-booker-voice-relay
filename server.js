@@ -2120,17 +2120,26 @@ async function waitForOpeningHints(state) {
   if (pending.length) await Promise.allSettled(pending);
 }
 
-function selectOpeningGreeting(state) {
-  const hint = state.callerAppointmentHint;
-  let greeting = state.openingGreeting;
-  if (hint?.matchCount > 0) {
-    greeting = `${greeting} I recognize this number may be associated with an upcoming appointment or appointment request. Are you calling about an existing appointment, or can I help you with something else?`;
-  } else if (state.returningCallerHint?.recognized) {
-    const custom = renderReturningGreeting(state);
-    if (custom) greeting = custom;
-    else if (state.returningCallerHint.offer_previous_services) greeting = `${greeting} Welcome back! Are you looking to book another service with us, or can I help with something else?`;
+function selectOpeningGreetingChoice(state) {
+  const original = state.openingGreeting;
+  if (state.callerAppointmentHint?.matchCount > 0) {
+    // Preserve the existing upcoming-appointment path and its priority.
+    return {mode: 'upcoming_appointment', text: `${original} I recognize this number may be associated with an upcoming appointment or appointment request. Are you calling about an existing appointment, or can I help you with something else?`};
   }
-  return greeting;
+  if (state.rules?.returning_recognition_enabled && !state.rules?.callback_only && state.returningCallerHint?.recognized) {
+    const custom = renderReturningGreeting(state);
+    if (custom) return {mode: 'personalized_returning', text: custom};
+    // NBB intentionally withholds name/template data for ambiguous histories.
+    // Never append the standard greeting, guess a name, or disclose a property.
+    return {mode: 'generic_returning', text: 'Welcome back!'};
+  }
+  return {mode: 'standard', text: original};
+}
+
+function openingGreetingInstruction(choice) {
+  const replacement = ['personalized_returning', 'generic_returning'].includes(choice.mode)
+    ? ' This is the complete replacement for the ordinary configured opening greeting. Do not prepend or append the ordinary greeting, any other salutation, or a follow-up question. Do not repeat the greeting.' : '';
+  return `Speak exactly this opening greeting and nothing else before waiting for the caller: ${JSON.stringify(choice.text)}.${replacement} Do not mention settings, enabled features, tools, integrations, or configuration.`;
 }
 
 function returningCallerInstruction(state) {
@@ -2500,15 +2509,14 @@ async function beginOpenAI(state, sessionToken) {
       if (hint?.matchCount > 0) pushCallerAppointmentHintContext(state);
       if (state.returningCallerHint?.recognized) pushReturningCallerHintContext(state);
 
-      const greeting = selectOpeningGreeting(state);
+      const greeting = selectOpeningGreetingChoice(state);
       if (state.rules?.returning_recognition_enabled) {
-        const greetingMode = hint?.matchCount > 0 ? 'upcoming_appointment' : renderReturningGreeting(state) ? 'personalized_returning' : state.returningCallerHint?.recognized && state.returningCallerHint.offer_previous_services ? 'generic_returning' : 'standard';
-        log('info', 'Returning caller greeting decision', {callSid: state.callSid, lookupStatus: state.returningHintStatus, greetingMode});
+        log('info', 'Returning caller greeting decision', {callSid: state.callSid, lookupStatus: state.returningHintStatus, greetingMode: greeting.mode});
       }
       state.openingGreetingRequested = true;
       requestModelResponse(
         state,
-        `Speak exactly this opening greeting and nothing else before waiting for the caller: ${JSON.stringify(greeting)}. Do not mention settings, enabled features, tools, integrations, or configuration.`,
+        openingGreetingInstruction(greeting),
         'opening_greeting',
         true
       );
@@ -4116,7 +4124,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.55' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.56' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });
