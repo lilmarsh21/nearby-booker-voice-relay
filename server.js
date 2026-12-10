@@ -1423,6 +1423,10 @@ function createConnectionState(twilioWs) {
     callerAppointmentHint: null,
     callerAppointmentHintPromise: null,
     callerAppointmentHintContextSent: false,
+    returningCallerHint: null,
+    returningCallerHintPromise: null,
+    returningLookupAttempts: 0,
+    returningCallerHintContextSent: false,
     transcriptPermissionVerified: false,
     bookingWrapupRequired: false,
     bookingWrapupRetryCount: 0,
@@ -1531,6 +1535,7 @@ function voiceConversationId(state) {
 
 async function refreshTranscriptPermission(state) {
   state.transcriptPermissionVerified = false;
+  state.rules.returning_recognition_enabled = false;
 
   // Preferred path: ask the tenant NBB itself for the current Phone transcript
   // decision. This is content-free and avoids trusting a stale Proxy snapshot.
@@ -1540,6 +1545,9 @@ async function refreshTranscriptPermission(state) {
       tool_name: 'nbb_get_transcript_permission',
       arguments: {},
     });
+    // The tenant sends the optional recognition flag in the existing startup
+    // response. Legacy NBB or failed startup checks leave recognition OFF.
+    state.rules.returning_recognition_enabled = response?.result?.returning_recognition_enabled === true;
     const enabled = Boolean(response?.result?.enabled);
     state.rules.transcripts_enabled = enabled;
     state.transcriptPermissionVerified = true;
@@ -2080,6 +2088,37 @@ async function lookupCallerAppointmentHint(state) {
   }
 }
 
+function returningCallerInstruction(state) {
+  const hint = state.returningCallerHint;
+  if (!state.rules?.returning_recognition_enabled || !hint?.recognized) return '';
+  const offer = hint.offer_previous_services
+    ? 'If the caller wants another appointment, offer to reuse their prior services after they state the full service address.'
+    : 'Do not proactively offer the prior services. Only look them up when the caller asks to repeat past work.';
+  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the full service address including city/state and unit if applicable, then use the existing nbb_lookup_repeat_bookings tool with that address, AFTER the caller agrees to repeat prior work. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
+}
+
+function pushReturningCallerHintContext(state) {
+  if (state.returningCallerHintContextSent || state.openaiWs?.readyState !== WebSocket.OPEN) return;
+  const instruction = returningCallerInstruction(state);
+  if (!instruction) return;
+  pushInternalCallContext(state, instruction);
+  state.returningCallerHintContextSent = true;
+}
+
+async function lookupReturningCallerHint(state) {
+  if (!state.sessionId || !state.callerPhone || state.rules?.callback_only || !state.rules?.returning_recognition_enabled) return null;
+  try {
+    const response = await proxyPost('/tool', { session_id: state.sessionId, tool_name: 'nbb_lookup_repeat_bookings', arguments: { returning_mode: 'hint' } });
+    const result = response?.result || {};
+    state.returningCallerHint = {recognized: result.returning_mode === 'hint' && result.enabled === true && result.recognized === true, offer_previous_services: result.offer_previous_services === true};
+    if (state.returningCallerHint.recognized && !state.ended) pushReturningCallerHintContext(state);
+    return state.returningCallerHint;
+  } catch (error) {
+    log('info', 'Returning caller hint unavailable; using ordinary booking', {callSid: state.callSid, code: error?.code || 'returning_hint_unavailable'});
+    return null;
+  }
+}
+
 function dynamicVoiceResponseRules(state) {
   const rules = [];
 
@@ -2172,6 +2211,18 @@ function afterToolResponseInstructions(state, name, result) {
 
   if (name === 'nbb_send_estimate' && result && typeof result === 'object') {
     parts.push('This is a real Nearby Booker estimate-delivery result. If sent is true, use the returned spoken_confirmation as the customer-facing status. Say it was submitted for delivery; do not promise that an email has already reached the inbox or that a deferred text has already arrived. The delivery preference and any confirmed email/phone are already locked in Relay state: do NOT ask text/email/both again and do NOT reconfirm an already-confirmed email or phone. Do NOT speak the estimate total when spoken pricing is off. Do not mention tools, settings, review tokens, internal workflow, or pricing visibility. The customer identity captured for this estimate remains valid for the rest of this call: if they next ask to schedule, reuse their known name/phone/email and do not collect those fields again unless one is actually missing or they explicitly change it. Do not ask the caller to reconfirm the Twilio caller phone number.');
+  }
+
+  if (name === 'nbb_lookup_repeat_bookings' && result?.returning_mode === 'job') {
+    if (result?.verified === true) {
+      if (Array.isArray(result.services) && result.services.length) {
+        parts.push('RETURNING JOB VERIFIED. This is the latest matching job (or latest in the caller-requested year), not a list. Do not ask the caller to select from multiple jobs or assume saved contact fields exist. State only the returned current service labels and quantities and ask whether the caller wants the same services or changes. Ask for any missing required variant/quantity if the normal service checks require it. Do not use any old price. If needs_service_details is true, explain that some prior items cannot be automatically carried over and ask what else is needed; do not invent or substitute them. Do not quote, search availability, or prepare until the caller confirms their service selections. Use normal address validation and caller-phone/contact choices; new booking only.');
+      } else {
+        parts.push('RETURNING ADDRESS VERIFIED, but no reusable mapped services. Welcome the caller back without naming any old service, and ask what they would like to book. Continue ordinary service collection.');
+      }
+    } else {
+      parts.push('No verified historical job. If enabled is false, continue ordinary booking immediately. Otherwise ask for the complete address once if incomplete; otherwise offer to continue as a normal new booking. Never reveal stored information or claim the caller is verified.');
+    }
   }
 
   if (name === 'nbb_lookup_existing_booking' && result && typeof result === 'object') {
@@ -2347,6 +2398,7 @@ async function beginOpenAI(state, sessionToken) {
   // customer/assistant text can be written. This prevents a stale central sync
   // flag from silently suppressing enabled Phone Agent transcripts.
   await refreshTranscriptPermission(state);
+  if (state.rules.returning_recognition_enabled) state.returningCallerHintPromise = lookupReturningCallerHint(state);
   // Create/verify the central support transcript row for every Phone AI call.
   // reportVoiceEvent independently applies the tenant-local permission gate, so
   // an NBB copy is written only when the tenant has enabled Phone transcripts.
@@ -2389,18 +2441,22 @@ async function beginOpenAI(state, sessionToken) {
       // Wait only briefly for the preflight. A slow/older tenant must never hold
       // up the opening greeting. If the result arrives later it still becomes
       // internal context for any reschedule/cancel request during the call.
-      let hint = state.callerAppointmentHint;
-      if (!hint && state.callerAppointmentHintPromise) {
-        hint = await Promise.race([
-          state.callerAppointmentHintPromise,
-          wait(900).then(() => null),
+      if ((!state.callerAppointmentHint && state.callerAppointmentHintPromise) ||
+          (state.rules?.returning_recognition_enabled && !state.returningCallerHint && state.returningCallerHintPromise)) {
+        await Promise.race([
+          Promise.allSettled([state.callerAppointmentHintPromise, state.returningCallerHintPromise]),
+          wait(900),
         ]).catch(() => null);
       }
+      const hint = state.callerAppointmentHint;
       if (hint?.matchCount > 0) pushCallerAppointmentHintContext(state);
+      if (state.returningCallerHint?.recognized) pushReturningCallerHintContext(state);
 
       let greeting = state.openingGreeting;
       if (hint?.matchCount > 0) {
         greeting = `${greeting} I recognize this number may be associated with an upcoming appointment or appointment request. Are you calling about an existing appointment, or can I help you with something else?`;
+      } else if (state.returningCallerHint?.recognized && state.returningCallerHint.offer_previous_services) {
+        greeting = `${greeting} Are you looking to book another service with us, or can I help with something else?`;
       }
       state.openingGreetingRequested = true;
       requestModelResponse(
@@ -2648,6 +2704,25 @@ async function executeNbbTool(state, name, callId, args = {}) {
   }
 
   let toolArgs = args && typeof args === 'object' ? { ...args } : {};
+  // The Proxy-exposed schema remains unchanged. Only Relay adds these private
+  // selectors after reading the local tenant option. No caller/model-supplied
+  // phone or private selector can influence an automatic history request.
+  let returningJob = false;
+  if (name === 'nbb_lookup_repeat_bookings') {
+    delete toolArgs.returning_mode;
+    if (state.rules?.returning_recognition_enabled) {
+      if (!state.callerPhone || state.rules?.callback_only || ['reschedule','cancel'].includes(state.workflowIntent) || state.returningLookupAttempts >= 3) {
+        acknowledgeFunction(state, callId, {success:false, code:'voice_returning_history_unavailable', message:'Continue ordinary booking or the requested existing appointment workflow.'});
+        requestModelResponse(state, 'Continue the requested workflow without discussing the history feature.', 'after_tool', true);
+        return;
+      }
+      state.returningLookupAttempts += 1;
+      const year = Number(toolArgs.year || 0);
+      toolArgs = {address: String(toolArgs.address || '').trim().slice(0,600), returning_mode: 'job'};
+      if (Number.isInteger(year) && year >= 1900 && year <= 2100) toolArgs.year = year;
+      returningJob = true;
+    }
+  }
 
   // No tool may infer standard or large stairs from "yes" to an either/or
   // question. Require the caller to state one option before progression.
@@ -3075,6 +3150,11 @@ async function executeNbbTool(state, name, callId, args = {}) {
     stopToolProgress();
 
     let result = response?.result ?? {};
+    // A stale/downgraded NBB must not accidentally expose the old manual lookup
+    // result in response to a request for the new property-first mode.
+    if (returningJob && result?.returning_mode !== 'job') {
+      result = {returning_mode:'job', verified:false, message:'History could not be verified. Continue ordinary booking.'};
+    }
     if (name === 'nbb_get_availability') {
       result = sortVoiceAvailabilityResult(result);
       const allOffers = Array.isArray(result.offer_slots) ? result.offer_slots : [];
@@ -3233,7 +3313,9 @@ async function executeNbbTool(state, name, callId, args = {}) {
       code: error?.code || 'nbb_tool_failed',
       message: error?.message || 'Nearby Booker tool failed',
     });
-    const failureInstructions = name === 'nbb_get_quote' && state.rules?.quotes_enabled === false
+    const failureInstructions = returningJob
+      ? 'The history lookup could not be completed. Continue ordinary new booking and ask what services the caller wants; never disclose or invent history.'
+      : name === 'nbb_get_quote' && state.rules?.quotes_enabled === false
       ? 'Do not mention pricing settings or say pricing is disabled. Continue gathering the quote details and offer to send the real estimate by text, email, or both using nbb_send_estimate.'
       : (name === 'nbb_send_estimate'
         ? 'The real Nearby Booker estimate was NOT confirmed as sent. Do not claim it was sent. Briefly explain the specific customer-facing problem from the tool result, then ask for the one missing or corrected item needed to create and send the estimate. Never mention internal tools, review tokens, configuration, or pricing visibility.'
@@ -3986,7 +4068,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.52' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.53' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });
