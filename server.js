@@ -11,6 +11,8 @@ const LOG_LEVEL = String(process.env.LOG_LEVEL || 'info').toLowerCase();
 // Retain the tenant's immutable session prompt for normal continuations.
 // 0 is a reversible, per-call rollback to the v0.2.58 request format.
 const STABLE_RESPONSE_PROMPT = String(process.env.RELAY_STABLE_RESPONSE_PROMPT ?? '1') !== '0';
+// Optional per-call rollback for the narrow speculative-response hold only.
+const CHECKPOINT_RESPONSE_HOLD = String(process.env.RELAY_CHECKPOINT_RESPONSE_HOLD ?? '1') !== '0';
 
 // Realtime's supported post-instructions context cap. Does not alter the
 // Proxy-owned session instructions, tools, model, or voice. Setting 0 restores
@@ -501,6 +503,14 @@ function compactVoiceServiceForRealtime(service) {
     compact.customer_description = publicDescription;
   }
 
+  // Sparse optional fields: an omitted field below has exactly its former
+  // empty value. Never drop a nonempty rule, question, alias, variant, price,
+  // or boolean capability. The complete NBB result remains authoritative.
+  for (const key of ['ai_context', 'clarification_question', 'aliases', 'required_questions', 'quantity_rules']) {
+    const value = compact[key];
+    if (value === '' || (value && typeof value === 'object' && Object.keys(value).length === 0
+        && (key !== 'quantity_rules' || !Array.isArray(value)))) delete compact[key];
+  }
   return compact;
 }
 
@@ -663,6 +673,10 @@ function realtimeUsageDiagnostic(state) {
       protected_service_rows: Number(state.verifiedServiceRows?.length || 0),
     },
     stable_prompt_enabled: STABLE_RESPONSE_PROMPT,
+    opening_greeting_mode: state.openingGreetingMode || 'unknown',
+    checkpoint_response_hold_enabled: CHECKPOINT_RESPONSE_HOLD,
+    checkpoint_responses_suppressed: Number(state.checkpointResponsesSuppressed || 0),
+    checkpoint_hold_timeouts: Number(state.checkpointHoldTimeouts || 0),
     stable_prompt_requests: Number(state.stablePromptRequests || 0),
     response_override_requests: Number(state.responseOverrideRequests || 0),
     progress_model_requests: Number(state.progressModelRequests || 0),
@@ -825,8 +839,15 @@ function spokenEmailReadbackPart(value, localPart = false) {
   return mapped.join('');
 }
 
+function combinedHistoricalReadbackQuestion(text) {
+  // The real spoken variant: "Are Chris Martin and chris@example.com still
+  // the right contact details for this appointment?" Match a contact-specific
+  // yes/no question, not a generic acknowledgement or final booking approval.
+  return /\bare\s+[^?\n]{1,350}?\s+and\s+[^?\n]{1,350}?\s+(?:still\s+)?(?:the\s+)?(?:right|correct)\s+(?:booking\s+|appointment\s+)?contact\s+(?:details|information)\b[^?\n]{0,80}\?/i.test(String(text || ''));
+}
+
 function isContactReadbackQuestion(text) {
-  return /\b(?:is (?:that|this|the email|the name) (?:still )?(?:correct|right)|are (?:those|these|both|they) (?:still )?(?:correct|right)|is that the (?:correct|right) (?:email|address)|can you confirm|please confirm|does that (?:sound|look) right|(?:should|can|may) I use (?:that|this|those|these|both|them))\b|\bcorrect\s*\?/i.test(String(text || ''));
+  return combinedHistoricalReadbackQuestion(text) || /\b(?:is (?:that|this|the email|the name) (?:still )?(?:correct|right)|are (?:those|these|both|they) (?:still )?(?:correct|right)|is that the (?:correct|right) (?:email|address)|can you confirm|please confirm|does that (?:sound|look) right|(?:should|can|may) I use (?:that|this|those|these|both|them))\b|\bcorrect\s*\?/i.test(String(text || ''));
 }
 
 function emailFromAssistantConfirmation(text) {
@@ -972,7 +993,11 @@ function historicalReadbackMatches(transcript, pending) {
   const key = contactNameKey(pending.name);
   // Require the complete name immediately before a readback delimiter. A
   // different surname suffix (e.g. Smith Junior) is not the same saved name.
-  const nameMatches = !pending.name || new RegExp(`(?:^| )(?:name (?:is |as )?|have |for )?${key}(?: (?:and|email|is that|is this|are those|are both|are these|should i|can i|may i|correct|right)\\b|$)`, 'u').test(clean);
+  const combined = combinedHistoricalReadbackQuestion(transcript)
+    ? String(transcript).match(/\bare\s+([^?\n]{1,200}?)\s+and\s+/i) : null;
+  const nameMatches = !pending.name || (combined
+    ? contactNameKey(combined[1].replace(/^(?:the\s+)?name\s+/i, '')) === key
+    : new RegExp(`(?:^| )(?:name (?:is |as )?|have (?:the name )?|for |confirm |are |is )${key}(?: (?:and|email|is that|is this|are those|are both|are these|should i|can i|may i|correct|right)\\b|$)`, 'u').test(clean));
   const emailMatches = !pending.email || emailFromAssistantConfirmation(transcript) === pending.email || readbackMatchesCallerEmail(transcript, pending.email);
   return nameMatches && emailMatches;
 }
@@ -1296,13 +1321,15 @@ function isBookingNotesDecline(text) {
 }
 
 function bookingPhoneOrNotesNextInstruction(state) {
+  const saved = historicalContactPending(state);
   const nameReminder = state.customerName
     ? 'The customer name is already captured. Reuse it.'
+    : saved?.name ? 'The verified historical name is available; confirm the saved contact fields together once, do not ask the caller to dictate the saved name.'
     : 'If the caller has not already given their name anywhere in this conversation, ask for it once; otherwise reuse the name they already stated. Do not invent one.';
   const notesReminder = state.rules?.ask_booking_notes && !state.bookingNotesChoiceResolved
     ? 'Then resolve the optional appointment notes once.'
     : 'Do not repeat completed appointment-notes questions.';
-  return `The booking phone is confirmed and locked; NEVER ask for or reconfirm it unless the caller explicitly changes it. ${nameReminder} ${notesReminder} Continue immediately with the booking review and explicit authorization using the actual NBB tools. Do not claim the appointment is booked before successful commit, and do not stall with generic filler.`;
+  return `The booking phone is confirmed and locked; NEVER ask for or reconfirm it unless the caller explicitly changes it. ${nameReminder} ${notesReminder} Continue directly to the next missing booking detail or call the preparation tool if all details are ready. No standalone acknowledgment or narration. Preserve the separate final booking review and explicit authorization using the actual NBB tools. Do not claim the appointment is booked before successful commit, and do not stall with generic filler.`;
 }
 
 // Multiple returned appointment windows require a specific caller choice.
@@ -1532,6 +1559,13 @@ function createConnectionState(twilioWs) {
     startupAudioGate: true,
     greetingAudioStarted: false,
     openingGreetingRequested: false,
+    openingGreetingMode: 'not_selected',
+    checkpointTranscriptItem: null,
+    heldCheckpointResponse: null,
+    suppressedCheckpointResponses: new Set(),
+    checkpointResponsesSuppressed: 0,
+    checkpointHoldTimeouts: 0,
+    notesDeclinedOnTurn: -1,
     greetingCallerVadSeen: false,
     droppedStartupAudioFrames: 0,
     pendingFunctionArgs: new Map(),
@@ -1837,6 +1871,9 @@ async function enterVoiceMessageMode(state) {
   if (state.messageMode) return true;
 
   state.messageMode = true;
+  state.checkpointTranscriptItem = null;
+  const held = discardHeldCheckpointResponse(state);
+  if (held) for (const event of held.events) dropCheckpointResponseEvent(state, event);
   // Message mode replaces the deterministic startup/greeting path. Accept caller
   // audio immediately even when 1 is pressed before the first greeting frame.
   state.startupAudioGate = false;
@@ -2140,8 +2177,8 @@ function callerAppointmentHintInstruction(state) {
   const count = Number(hint?.matchCount || 0);
   if (count <= 0) return '';
   return count > 1
-    ? 'CALLER APPOINTMENT HINT: the authenticated caller number is associated with more than one active/future appointment. This is NOT verification. Do not reveal candidate dates, times, addresses, customer names, or booking IDs from caller ID alone. If the caller wants to change an appointment, ask for the service address and use nbb_lookup_existing_booking. If more than one appointment remains after the address, ask the caller for the CURRENT appointment date, and if still ambiguous ask for the current start time. Never guess which appointment they mean.'
-    : 'CALLER APPOINTMENT HINT: the authenticated caller number is associated with an active/future appointment. This is NOT verification. Do not reveal its date, time, address, customer name, or booking ID from caller ID alone. If the caller wants to change it, ask for the service address and use nbb_lookup_existing_booking.';
+    ? 'CALLER APPOINTMENT HINT: the authenticated caller number is associated with more than one active/future appointment. This is NOT verification. Do not reveal candidate dates, times, addresses, customer names, or booking IDs from caller ID alone. If the caller wants to change an appointment, ask for the service address and use nbb_lookup_existing_booking. If more than one appointment remains after the address, ask the caller for the CURRENT appointment date, and if still ambiguous ask for the current start time. Never guess which appointment they mean. If the opening greeting has already begun, do not greet again or interrupt the caller; use this hint only when relevant to their request.'
+    : 'CALLER APPOINTMENT HINT: the authenticated caller number is associated with an active/future appointment. This is NOT verification. Do not reveal its date, time, address, customer name, or booking ID from caller ID alone. If the caller wants to change it, ask for the service address and use nbb_lookup_existing_booking. If the opening greeting has already begun, do not greet again or interrupt the caller; use this hint only when relevant to their request.';
 }
 
 function pushCallerAppointmentHintContext(state) {
@@ -2201,7 +2238,7 @@ function renderReturningGreeting(state) {
 async function waitForOpeningHints(state) {
   const pending = [];
   if (!state.callerAppointmentHint && state.callerAppointmentHintPromise) {
-    pending.push(Promise.race([state.callerAppointmentHintPromise, wait(900)]));
+    pending.push(Promise.race([state.callerAppointmentHintPromise, wait(3500)]));
   }
   if (state.rules?.returning_recognition_enabled && state.returningHintStatus === 'pending' && state.returningCallerHintPromise) {
     pending.push(Promise.race([state.returningCallerHintPromise, wait(3500)]));
@@ -2212,8 +2249,13 @@ async function waitForOpeningHints(state) {
 function selectOpeningGreetingChoice(state) {
   const original = state.openingGreeting;
   if (state.callerAppointmentHint?.matchCount > 0) {
-    // Preserve the existing upcoming-appointment path and its priority.
-    return {mode: 'upcoming_appointment', text: `${original} I recognize this number may be associated with an upcoming appointment or appointment request. Are you calling about an existing appointment, or can I help you with something else?`};
+    // The old implementation literally prepended the default greeting. Select
+    // ONE complete greeting instead, with no identity/appointment disclosure.
+    const business = String(state.businessName || '').trim();
+    const opening = business ? `Thanks for calling ${business}.` : 'Thanks for calling.';
+    const leaveMessage = state.rules?.leave_message_enabled ? ' Press 1 at any time to leave a message.' : '';
+    const upcoming = state.callerAppointmentHint.matchCount > 1 ? 'one or more upcoming appointments or appointment requests' : 'an upcoming appointment or appointment request';
+    return {mode: 'upcoming_appointment', text: `${opening}${leaveMessage} I recognize this number may be associated with ${upcoming}. Are you calling to make changes to an existing appointment, or can I help you with something else?`};
   }
   if (state.rules?.returning_recognition_enabled && !state.rules?.callback_only && state.returningCallerHint?.recognized) {
     const custom = renderReturningGreeting(state);
@@ -2229,7 +2271,7 @@ function selectOpeningGreetingChoice(state) {
 }
 
 function openingGreetingInstruction(choice) {
-  const replacement = ['personalized_returning', 'generic_returning'].includes(choice.mode)
+  const replacement = ['upcoming_appointment', 'personalized_returning', 'generic_returning'].includes(choice.mode)
     ? ' This is the complete replacement for the ordinary configured opening greeting. Do not prepend or append the ordinary greeting, any other salutation, or a follow-up question. Do not repeat the greeting.' : '';
   return `Speak exactly this opening greeting and nothing else before waiting for the caller: ${JSON.stringify(choice.text)}.${replacement} Do not mention settings, enabled features, tools, integrations, or configuration.`;
 }
@@ -2360,7 +2402,7 @@ function afterToolResponseInstructions(state, name, result) {
   ];
 
   if (name === 'nbb_get_business_context') {
-    parts.push('Consume this business context SILENTLY. Never read or paraphrase capability state, toggles, configuration, pricing visibility, booking enablement, service metadata, or internal status to the caller. Use it only to ask the next natural customer-facing question. SERVICE SELECTION SAFETY: compare every plausible configured service using its category, service label, aliases, private AI description, and private selection rules. If the caller wording could match more than one service and the distinction changes fulfillment or workflow, such as in-home versus pickup/drop-off, do not guess. Ask exactly one concise clarifying question and wait before quote, availability, or booking.');
+    parts.push('In the compact service catalog, omitted ai_context or clarification_question means empty text, omitted aliases or required_questions means an empty list, and omitted quantity_rules means an empty object; all configured services and nonempty rules remain present. Consume this business context SILENTLY. Never read or paraphrase capability state, toggles, configuration, pricing visibility, booking enablement, service metadata, or internal status to the caller. Use it only to ask the next natural customer-facing question. SERVICE SELECTION SAFETY: compare every plausible configured service using its category, service label, aliases, private AI description, and private selection rules. If the caller wording could match more than one service and the distinction changes fulfillment or workflow, such as in-home versus pickup/drop-off, do not guess. Ask exactly one concise clarifying question and wait before quote, availability, or booking.');
   }
 
   if (name === 'nbb_lookup_estimate' && result && typeof result === 'object' && result.found) {
@@ -2639,17 +2681,16 @@ async function beginOpenAI(state, sessionToken) {
         pushInternalCallContext(state, `The verified Twilio caller number is ${state.callerPhone}. For BOOKING, do not assume this is the appointment contact number. Before preparing a booking, explicitly ask whether the caller wants to use the number they are calling from or a different number. For estimate SMS/callback behavior, continue following the existing channel-specific rules.`);
       }
 
-      // Allow returning history a bounded additional window only when enabled.
-      // Existing appointment-only calls retain their original 900ms budget.
+      // Wait for both privacy-safe hints concurrently, each with the same bounded
+      // 3.5s budget. A slow future lookup must not lose to the returning hint.
       await waitForOpeningHints(state);
       const hint = state.callerAppointmentHint;
       if (hint?.matchCount > 0) pushCallerAppointmentHintContext(state);
       if (state.returningCallerHint?.recognized) pushReturningCallerHintContext(state);
 
       const greeting = selectOpeningGreetingChoice(state);
-      if (state.rules?.returning_recognition_enabled) {
-        log('info', 'Returning caller greeting decision', {callSid: state.callSid, lookupStatus: state.returningHintStatus, greetingMode: greeting.mode});
-      }
+      state.openingGreetingMode = greeting.mode;
+      log('info', 'Caller greeting decision', {callSid: state.callSid, lookupStatus: state.returningHintStatus, greetingMode: greeting.mode, upcomingHintMatched: Boolean(state.callerAppointmentHint?.matchCount > 0)});
       state.openingGreetingRequested = true;
       requestModelResponse(
         state,
@@ -2662,6 +2703,7 @@ async function beginOpenAI(state, sessionToken) {
       log('warn', 'Opening greeting preflight failed safely; using configured greeting', { callSid: state.callSid, code: error?.code || 'opening_greeting_preflight_failed' });
       if (!state.openingGreetingRequested) {
         state.openingGreetingRequested = true;
+        state.openingGreetingMode = 'standard_fallback';
         requestModelResponse(
           state,
           `Speak exactly this opening greeting and nothing else before waiting for the caller: ${JSON.stringify(state.openingGreeting)}. Do not mention settings, enabled features, tools, integrations, or configuration.`,
@@ -2738,11 +2780,16 @@ function queueDeterministicContinuation(state, instructions, reason) {
   // Anything queued before the caller's deterministic answer belongs to the old
   // conversational phase. Purge it before cancelling an automatic Realtime
   // response; otherwise response.done can replay that obsolete prompt later.
+  const held = discardHeldCheckpointResponse(state);
   clearQueuedResponse(state);
-  if (state.responseActive || state.responseRequestPending) {
+  const terminalAlreadyReceived = held?.events.some(event => ['response.done','response.cancelled','response.failed'].includes(event.type));
+  if ((state.responseActive || state.responseRequestPending) && !terminalAlreadyReceived) {
     safeSend(state.openaiWs, { type: 'response.cancel' });
   }
   requestModelResponse(state, instructions, reason, true);
+  // If a complete speculative response was held, replay its terminal event
+  // only, to preserve usage accounting and release the queued continuation.
+  if (held) for (const event of held.events) dropCheckpointResponseEvent(state, event);
 }
 
 function handleBookingPhonePreferenceTool(state, callId, args = {}) {
@@ -2838,6 +2885,14 @@ function handleBookingNotesTool(state, callId, args = {}) {
   const notes = String(args?.notes || '').trim().slice(0, 4000);
 
   if (mode === 'none' || mode === 'no') {
+    if (state.bookingNotesChoiceResolved && !state.bookingNotes && state.notesDeclinedOnTurn === Number(state.callerTurn || 0)) {
+      acknowledgeFunction(state, callId, { success: true, notes_added: false, resolved: true, already_resolved: true });
+      if (state.queuedResponseReason === 'booking_notes_declined_continue') return;
+      // A tool-only response still needs its normal continuation, but must not
+      // invalidate a prepared review or reopen notes merely for a duplicate.
+      requestModelResponse(state, bookingPhoneOrNotesNextInstruction(state), 'booking_notes_none', true);
+      return;
+    }
     state.bookingNotesChoiceResolved = true;
     state.bookingNotes = '';
     state.awaitingBookingNotesChoice = false;
@@ -3629,9 +3684,104 @@ async function handleFunctionCall(state, name, callId, args = {}) {
   requestModelResponse(state, 'Briefly explain that the requested phone action is unavailable and continue helping.', 'unknown_tool', true);
 }
 
+function isTranscriptOwnedCheckpoint(state) {
+  if (!CHECKPOINT_RESPONSE_HOLD || state.rules?.callback_only || ['reschedule','cancel','callback'].includes(state.workflowIntent)) return false;
+  const last = [...(state.conversationMessages || [])].reverse().find(row => row?.role === 'assistant');
+  return Boolean(state.pendingContactConfirmation?.type === 'history_contact'
+    || (!state.serviceCollectionClosed && (state.awaitingAdditionalServiceDecision || isAdditionalServiceQuestion(last?.content || '')))
+    || (state.rules?.ask_booking_notes && !state.bookingNotesChoiceResolved && isBookingNotesQuestion(last?.content || '')));
+}
+
+function releaseCheckpointResponse(state, timedOut = false) {
+  const held = state.heldCheckpointResponse;
+  if (!held) return;
+  state.heldCheckpointResponse = null;
+  clearTimeout(held.timer);
+  if (timedOut) state.checkpointHoldTimeouts += 1;
+  if (state.ended || state.ending || state.messageMode) return;
+  for (const event of held.events) processOpenAIEvent(state, event);
+}
+
+function dropCheckpointResponseEvent(state, event) {
+  const type = String(event?.type || '');
+  // The cancelled model may have emitted a completed tool item. Satisfy its
+  // conversation protocol without dispatching any tenant/local tool action.
+  if (type === 'response.output_item.done' && event.item?.type === 'function_call' && event.item?.status !== 'incomplete') {
+    const callId = String(event.item.call_id || '');
+    if (callId && !state.handledFunctionCalls.has(callId)) {
+      state.handledFunctionCalls.add(callId);
+      state.pendingFunctionArgs.delete(callId);
+      acknowledgeFunction(state, callId, {success:false, code:'voice_superseded_checkpoint', message:'Superseded by the authoritative caller answer. Continue from the latest Relay state.'});
+    }
+  }
+  if (['response.done','response.cancelled','response.failed'].includes(type)) processOpenAIEvent(state, event);
+}
+
+function discardHeldCheckpointResponse(state) {
+  const held = state.heldCheckpointResponse;
+  if (!held) return null;
+  state.heldCheckpointResponse = null;
+  clearTimeout(held.timer);
+  state.suppressedCheckpointResponses.add(held.id);
+  if (state.suppressedCheckpointResponses.size > 24) state.suppressedCheckpointResponses.delete(state.suppressedCheckpointResponses.values().next().value);
+  state.checkpointResponsesSuppressed += 1;
+  return held;
+}
+
 function handleOpenAIEvent(state, raw) {
   let event;
   try { event = JSON.parse(raw.toString()); } catch { return; }
+  const type = String(event?.type || '');
+  const id = String(event?.response_id || event?.response?.id || '');
+  if (id && state.suppressedCheckpointResponses.has(id) && type.startsWith('response.') && type !== 'response.created') {
+    dropCheckpointResponseEvent(state, event);
+    return;
+  }
+  if (state.heldCheckpointResponse && type.startsWith('response.') && type !== 'response.created' && id === state.heldCheckpointResponse.id) {
+    const held = state.heldCheckpointResponse;
+    held.events.push(event);
+    held.bytes += raw.length || String(raw).length;
+    if (held.events.length >= 256 || held.bytes > 512000) releaseCheckpointResponse(state, true);
+    return;
+  }
+  if (type === 'input_audio_buffer.speech_stopped' && !state.startupAudioGate && !state.messageMode && isTranscriptOwnedCheckpoint(state)) {
+    state.checkpointTranscriptItem = String(event.item_id || '') || '*';
+  }
+  if (type === 'input_audio_buffer.speech_started') {
+    state.checkpointTranscriptItem = null;
+    if (state.heldCheckpointResponse) releaseCheckpointResponse(state, true);
+  }
+  if (type === 'response.created' && id && state.checkpointTranscriptItem && !state.responseRequestPending && !state.messageMode && !state.startupAudioGate) {
+    // Only hold speculative automatic output for the three transcript-owned
+    // checkpoints. Other VAD responses, greetings, tools and voice settings
+    // are unchanged. Fail open if the transcript is delayed or missing.
+    releaseCheckpointResponse(state, true);
+    processOpenAIEvent(state, event);
+    const held = {id, events:[], bytes:0, timer:null};
+    state.heldCheckpointResponse = held;
+    held.timer = setTimeout(() => {
+      if (state.heldCheckpointResponse === held) {
+        state.checkpointTranscriptItem = null;
+        releaseCheckpointResponse(state, true);
+      }
+    }, 1500);
+    return;
+  }
+  if (type === 'conversation.item.input_audio_transcription.completed' || type === 'conversation.item.input_audio_transcription.failed') {
+    const item = String(event.item_id || '');
+    const matches = state.checkpointTranscriptItem && (state.checkpointTranscriptItem === '*' || !item || item === state.checkpointTranscriptItem);
+    if (matches) state.checkpointTranscriptItem = null;
+    processOpenAIEvent(state, event);
+    if (matches && state.transferInProgress) {
+      const held = discardHeldCheckpointResponse(state);
+      if (held) for (const buffered of held.events) dropCheckpointResponseEvent(state, buffered);
+    } else if (matches) releaseCheckpointResponse(state);
+    return;
+  }
+  processOpenAIEvent(state, event);
+}
+
+function processOpenAIEvent(state, event) {
   const type = String(event?.type || '');
 
   if (type === 'session.updated' && state.contextBudgetRequested) {
@@ -3921,6 +4071,7 @@ function handleOpenAIEvent(state, raw) {
         && isBookingNotesDecline(transcript)) {
       state.bookingNotes = '';
       state.bookingNotesChoiceResolved = true;
+      state.notesDeclinedOnTurn = Number(state.callerTurn || 0);
       state.awaitingBookingNotesChoice = false;
       invalidatePreparedBookingForContactChange(state);
       const pendingPhone = state.pendingContactConfirmation?.type === 'phone'
@@ -3939,11 +4090,12 @@ function handleOpenAIEvent(state, raw) {
       pushInternalCallContext(state, 'The caller just answered NO to optional appointment notes. Notes are resolved as NONE. This was NOT rejection of any contact value. Continue the booking and do not ask for notes again.');
       queueDeterministicContinuation(
         state,
-        pendingContactType
+        pendingContactType === 'history_contact' ? historyReadbackInstruction(state.pendingContactConfirmation) : pendingContactType
           ? `The caller declined NOTES, not the ${pendingContactType}. There is a separate unconfirmed ${pendingContactType} pending. Read it back once and ask for confirmation, then continue.`
           : bookingPhoneOrNotesNextInstruction(state),
         pendingContactType === 'phone' ? 'booking_phone_confirmation_required'
           : pendingContactType === 'email' ? 'email_confirmation_required'
+          : pendingContactType === 'history_contact' ? 'historical_contact_confirmation_required'
           : 'booking_notes_declined_continue'
       );
       return;
@@ -3974,7 +4126,7 @@ function handleOpenAIEvent(state, raw) {
           state.pendingContactConfirmation = null;
           invalidatePreparedBookingForContactChange(state);
           pushInternalCallContext(state, `The caller explicitly confirmed the verified historical booking contact fields ${[pending.name && 'name', pending.email && 'email'].filter(Boolean).join(' and ')}. ${customerContinuityInstruction(state)} Do not read confirmed contact details back again. This was NOT final booking approval.`);
-          queueDeterministicContinuation(state, 'The saved contact details are confirmed. Do not reconfirm them. Continue immediately with the next missing booking field or prepare the booking if all details are ready. No standalone acknowledgement.', 'historical_contact_confirmed_continue');
+          queueDeterministicContinuation(state, 'The saved name and email fields that were just confirmed are locked. Do not repeat or reconfirm those fields. If all required details are ready, call nbb_prepare_booking directly with the confirmed values, without any spoken preamble. Otherwise ask only the next missing field. Keep final booking authorization separate.', 'historical_contact_confirmed_continue');
           return;
         }
         if (isNegativeBookingConfirmation(transcript) || emailCorrection || nameCorrection || historyCorrection) {
@@ -4135,6 +4287,7 @@ function handleOpenAIEvent(state, raw) {
         }
       }
       if (!state.pendingContactConfirmation && !state.confirmedEmail && !state.awaitingBookingConfirmation
+          && !(historicalContactPending(state)?.name && combinedHistoricalReadbackQuestion(transcript))
           && (['booking', 'estimate'].includes(String(state.workflowIntent || '')) || (!state.workflowIntent && (state.historicalContact || state.bookingPhoneChoiceResolved)))) {
         const parsedReadback = emailFromAssistantConfirmation(transcript);
         // Strictly match a complete readback against the caller's candidate
@@ -4345,6 +4498,9 @@ function handleOpenAIEvent(state, raw) {
 async function finishSession(state, disposition = 'ended') {
   if (state.ended || state.ending) return;
   state.ending = true;
+  state.checkpointTranscriptItem = null;
+  const held = discardHeldCheckpointResponse(state);
+  if (held) for (const event of held.events) if (event.type === 'response.done') captureRealtimeUsage(state, event);
   clearContinuationWatchdog(state);
   clearAutomaticBargeTimer(state);
   clearSilenceHangupTimer(state);
@@ -4405,7 +4561,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.59' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.60' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });

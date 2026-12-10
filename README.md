@@ -1,4 +1,4 @@
-# Nearby Booker Voice Relay v0.2.59
+# Nearby Booker Voice Relay v0.2.60
 
 This is the **standalone, isolated realtime media service** for Nearby Booker Phone AI.
 
@@ -121,3 +121,7 @@ Requires NBB 165 for specific clarification codes and spoken number normalizatio
 ## v0.2.59 — verified returning contact and stable prompt transport
 
 Deploy with NBB 166; Proxy 2.55 is unchanged. Existing environment variables remain valid. Routine explicit responses retain the tenant session prompt and append scoped continuation guidance. For a reversible prompt-transport rollback, set `RELAY_STABLE_RESPONSE_PROMPT=0` (default `1`). Existing context budget configuration is unchanged. See `RELAY-v0.2.59-CONTACT-CACHE.txt` for implementation, checks and limitations.
+
+## v0.2.60 — exclusive upcoming greeting, single historical contact confirmation
+
+Deploy Relay only alongside existing NBB 166 and Proxy 2.55. Stable prompt caching stays enabled. The new checkpoint response hold is enabled by default and can be disabled with `RELAY_CHECKPOINT_RESPONSE_HOLD=0` if a live-call timing regression occurs; no new required environment variables. No scheduling, pricing, route calculations, or model/voice changes. See `RELAY-v0.2.60-TARGETED-CONVERSATION.txt`.
