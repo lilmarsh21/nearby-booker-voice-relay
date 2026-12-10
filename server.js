@@ -1428,6 +1428,7 @@ function createConnectionState(twilioWs) {
     returningHintStatus: 'not_started',
     returningRecognitionSettingStatus: 'unknown',
     returningLookupAttempts: 0,
+    returningLastLookup: null,
     returningCallerHintContextSent: false,
     transcriptPermissionVerified: false,
     bookingWrapupRequired: false,
@@ -2151,7 +2152,7 @@ function returningCallerInstruction(state) {
   const offer = hint.offer_previous_services
     ? 'If the caller wants another appointment, offer to reuse their prior services after they state the full service address.'
     : 'Do not proactively offer the prior services. Only look them up when the caller asks to repeat past work.';
-  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the full service address including city/state and unit if applicable, then use the existing nbb_lookup_repeat_bookings tool with that address, AFTER the caller agrees to repeat prior work. If the opening greeting has already happened, do not restart or repeat it; apply this hint on the next relevant booking turn. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details in the conversation; only the separately configured opening greeting may contain a name. Do not treat that greeting as identity verification or reuse the name as confirmed booking contact information. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
+  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the street number, street name and city, plus apartment or unit when applicable. State and ZIP are not normally required. Convert clearly spoken house numbers to their exact digits without guessing. Use the existing nbb_lookup_repeat_bookings tool with the complete caller-supplied address AFTER the caller agrees to repeat prior work. If the tool asks for one missing field, ask only for that field, then combine the answer with the previously supplied address in the next lookup. Never retry an unchanged address on your own. If the opening greeting has already happened, do not restart or repeat it; apply this hint on the next relevant booking turn. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details in the conversation; only the separately configured opening greeting may contain a name. Do not treat that greeting as identity verification or reuse the name as confirmed booking contact information. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
 }
 
 function pushReturningCallerHintContext(state) {
@@ -2286,8 +2287,24 @@ function afterToolResponseInstructions(state, name, result) {
       } else {
         parts.push('RETURNING ADDRESS VERIFIED, but no reusable mapped services. Welcome the caller back without naming any old service, and ask what they would like to book. Continue ordinary service collection.');
       }
+      if (typeof result.verified_input_address === 'string' && result.verified_input_address.trim()) {
+        parts.push('The caller-supplied address has matched history. Use this exact returned caller-supplied input for normal nbb_validate_address when needed: ' + JSON.stringify(result.verified_input_address) + '. Do not ask for the address again unless normal address validation requires a correction or the caller changes it. Historical verification does not replace live address validation.');
+      }
     } else {
-      parts.push('No verified historical job. If enabled is false, continue ordinary booking immediately. Otherwise ask for the complete address once if incomplete; otherwise offer to continue as a normal new booking. Never reveal stored information or claim the caller is verified.');
+      const needs = result.enabled === false || state.returningLookupAttempts >= 3 ? 'no_match' : String(result.needs || 'no_match');
+      const questions = {
+        street_address: 'What is the street number and street name?',
+        city: 'What city is that in?',
+        unit: 'Is there an apartment or unit number?',
+        state: 'What state is that in?',
+        zip: 'What is the ZIP code?',
+        ambiguous: 'Could you clarify the street number, street name and city?'
+      };
+      if (Object.hasOwn(questions, needs)) {
+        parts.push('HISTORY ADDRESS CLARIFICATION. Ask only this one question: ' + JSON.stringify(questions[needs]) + ' Wait for the caller. Do not ask for the whole address again. Combine the new caller-supplied detail with the address already given in this call before the next lookup. No candidate addresses or history may be disclosed.');
+      } else {
+        parts.push('HISTORY NOT VERIFIED. Stop the repeat-history lookup for this address. Do not ask the caller to repeat it or mention internal tools. Say you could not verify the previous job and ask what services they would like to schedule as a new booking. Never disclose or invent history.');
+      }
     }
   }
 
@@ -2775,10 +2792,30 @@ async function executeNbbTool(state, name, callId, args = {}) {
         requestModelResponse(state, 'Continue the requested workflow without discussing the history feature.', 'after_tool', true);
         return;
       }
-      state.returningLookupAttempts += 1;
       const year = Number(toolArgs.year || 0);
       toolArgs = {address: String(toolArgs.address || '').trim().slice(0,600), returning_mode: 'job'};
       if (Number.isInteger(year) && year >= 1900 && year <= 2100) toolArgs.year = year;
+      // Do not spend retries (or create duplicate prompts) on identical model tool calls.
+      const key = JSON.stringify([toolArgs.address.toLowerCase().replace(/\s+/g,' '),toolArgs.year || 0]);
+      const turn = Number(state.callerTurn || 0);
+      const last = state.returningLastLookup;
+      if (last && (last.pending || last.turn === turn)) {
+        acknowledgeFunction(state, callId, {success:false, code:'voice_returning_lookup_duplicate', message:'Wait for the caller to answer the previous question. Do not repeat the lookup or question.'});
+        return;
+      }
+      if (last?.key === key) {
+        if (last.result?.verified === true) {
+          acknowledgeFunction(state, callId, {success:true,data:last.result});
+          requestModelResponse(state, afterToolResponseInstructions(state,name,last.result), 'after_tool', true);
+          return;
+        }
+        const fallback = {returning_mode:'job',verified:false,needs:'no_match',message:'The unchanged address could not be verified. Continue normal booking.'};
+        acknowledgeFunction(state,callId,{success:true,data:fallback});
+        requestModelResponse(state,afterToolResponseInstructions(state,name,fallback),'after_tool',true);
+        return;
+      }
+      state.returningLookupAttempts += 1;
+      state.returningLastLookup = {key,turn,pending:true,result:null};
       returningJob = true;
     }
   }
@@ -3214,6 +3251,10 @@ async function executeNbbTool(state, name, callId, args = {}) {
     if (returningJob && result?.returning_mode !== 'job') {
       result = {returning_mode:'job', verified:false, message:'History could not be verified. Continue ordinary booking.'};
     }
+    if (returningJob) {
+      if (state.returningLastLookup) {state.returningLastLookup.pending=false;state.returningLastLookup.result=result;}
+      log('info','Returning caller address verification',{callSid:state.callSid,verified:result.verified===true,needs:result.verified===true?'none':String(result.needs||'no_match'),attempt:state.returningLookupAttempts,elapsedMs:Date.now()-startedAt});
+    }
     if (name === 'nbb_get_availability') {
       result = sortVoiceAvailabilityResult(result);
       const allOffers = Array.isArray(result.offer_slots) ? result.offer_slots : [];
@@ -3372,6 +3413,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
       code: error?.code || 'nbb_tool_failed',
       message: error?.message || 'Nearby Booker tool failed',
     });
+    if(returningJob && state.returningLastLookup){state.returningLastLookup.pending=false;state.returningLastLookup.result=null;}
     const failureInstructions = returningJob
       ? 'The history lookup could not be completed. Continue ordinary new booking and ask what services the caller wants; never disclose or invent history.'
       : name === 'nbb_get_quote' && state.rules?.quotes_enabled === false
@@ -4127,7 +4169,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.57' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.58' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });
