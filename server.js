@@ -8,6 +8,9 @@ const PROXY_BASE = (process.env.GEOVEE_PROXY_VOICE_BASE_URL || 'https://sub.geov
 const RELAY_SECRET = String(process.env.GEOVEE_VOICE_RELAY_SECRET || '').trim();
 const OPENAI_WS_BASE = String(process.env.OPENAI_REALTIME_WS_BASE || 'wss://api.openai.com/v1/realtime').trim();
 const LOG_LEVEL = String(process.env.LOG_LEVEL || 'info').toLowerCase();
+// Retain the tenant's immutable session prompt for normal continuations.
+// 0 is a reversible, per-call rollback to the v0.2.58 request format.
+const STABLE_RESPONSE_PROMPT = String(process.env.RELAY_STABLE_RESPONSE_PROMPT ?? '1') !== '0';
 
 // Realtime's supported post-instructions context cap. Does not alter the
 // Proxy-owned session instructions, tools, model, or voice. Setting 0 restores
@@ -659,6 +662,9 @@ function realtimeUsageDiagnostic(state) {
       server_rejected: Boolean(state.contextBudgetRejected),
       protected_service_rows: Number(state.verifiedServiceRows?.length || 0),
     },
+    stable_prompt_enabled: STABLE_RESPONSE_PROMPT,
+    stable_prompt_requests: Number(state.stablePromptRequests || 0),
+    response_override_requests: Number(state.responseOverrideRequests || 0),
     progress_model_requests: Number(state.progressModelRequests || 0),
     progress_stale_responses_suppressed: Number(state.progressStaleResponsesSuppressed || 0),
     internal_context_duplicates_skipped: Number(state.duplicateInternalContextsAvoided || 0),
@@ -669,6 +675,7 @@ function realtimeUsageDiagnostic(state) {
     // No contents, caller identifiers, contact values or credentials in this telemetry.
     response_reasons: Object.fromEntries(Object.entries(u.byReason || {}).sort((a,b) => b[1].input - a[1].input).slice(0, 5)),
     checkpoint_counts: state.conversationCheckpointCounts || {},
+    tool_payloads_bytes: Object.fromEntries(Object.entries(p.byTool || {}).map(([name,row])=>[name,{calls:row.calls,raw:row.rawBytes,model:row.modelBytes}])),
     output_tokens: Number(u.outputTokens || 0),
     output_text: Number(u.outputTextTokens || 0),
     output_audio: Number(u.outputAudioTokens || 0),
@@ -818,15 +825,21 @@ function spokenEmailReadbackPart(value, localPart = false) {
   return mapped.join('');
 }
 
+function isContactReadbackQuestion(text) {
+  return /\b(?:is (?:that|this|the email|the name) (?:still )?(?:correct|right)|are (?:those|these|both|they) (?:still )?(?:correct|right)|is that the (?:correct|right) (?:email|address)|can you confirm|please confirm|does that (?:sound|look) right|(?:should|can|may) I use (?:that|this|those|these|both|them))\b|\bcorrect\s*\?/i.test(String(text || ''));
+}
+
 function emailFromAssistantConfirmation(text) {
   // Require an actual confirmation question. Never infer caller verification
   // from a plain statement of an email address.
   const source = String(text || '').trim();
-  const question = /\b(?:is (?:that|this|the email) (?:correct|right)|is that the (?:correct|right) (?:email|address)|can you confirm|please confirm|does that (?:sound|look) right)\b|\bcorrect\s*\?/i;
-  if (!question.test(source)) return '';
+  if (!isContactReadbackQuestion(source)) return '';
+  const exact = source.match(/(?<![a-z0-9._%+\-@])[a-z0-9._%+\-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?![a-z0-9_%+\-@]|\.[a-z0-9-])/gi) || [];
+  if (exact.length === 1 && exact[0].length <= 254 && exact[0].split('@')[0].length <= 64) return normalizedEmail(exact[0]);
+  if (exact.length > 1) return '';
   // Discard trailing question, not the email that precedes it. The leading
   // 'please confirm' form is intentionally supported too.
-  const parts = source.split(/\b(?:is (?:that|this|the email) (?:correct|right)|is that the (?:correct|right) (?:email|address)|does that (?:sound|look) right)\b|\bcorrect\s*\?/i);
+  const parts = source.split(/\b(?:is (?:that|this|the email|the name) (?:still )?(?:correct|right)|are (?:those|these|both|they) (?:still )?(?:correct|right)|is that the (?:correct|right) (?:email|address)|does that (?:sound|look) right|(?:should|can|may) I use (?:that|this|those|these|both|them))\b|\bcorrect\s*\?/i);
   let spoken = parts[0].toLowerCase().replace(/[—–]/g, ' ').trim();
   // Recognize the full readback prefix; extracting a substring beginning at
   // just the last digit would otherwise let '6 at gmail dot com' confirm a
@@ -871,10 +884,12 @@ function emailFromAssistantConfirmation(text) {
 // heard, and the caller still has to explicitly approve the readback.
 function callerEmailCandidate(text) {
   const source = String(text || '').trim();
-  const direct = source.match(/\b[a-z0-9._%+\-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b/i);
-  if (direct) return normalizedEmail(direct[0]);
+  const direct = source.match(/(?<![a-z0-9._%+\-@])[a-z0-9._%+\-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?![a-z0-9_%+\-@]|\.[a-z0-9-])/gi) || [];
+  if (direct.length === 1) return normalizedEmail(direct[0]);
+  if (direct.length > 1) return '';
   const marker = source.match(/\b(?:my|the|an?)\s+email(?: address)?\s+(?:is|as|would be|should be)\s+(.+)$/i)
-    || source.match(/\b(?:email(?: address)?\s*[:,-]?|send\s+it\s+to)\s+(.+)$/i);
+    || source.match(/\b(?:email(?: address)?\s*[:,-]?|send\s+it\s+to)\s+(.+)$/i)
+    || source.match(/^(?:no[,.!]?\s+)?(?:it(?:'s| is)|that(?:'s| is))\s+(.+)$/i);
   if (!marker) return '';
   // Reuse the strict all-character parser. This stores a candidate only, not
   // a confirmed address, and requires a separate spoken readback + caller yes.
@@ -885,15 +900,81 @@ function readbackMatchesCallerEmail(utterance, expectedEmail) {
   const expected = normalizedEmail(expectedEmail);
   if (!/^[a-z0-9._%+\-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(expected)) return false;
   const spoken = String(utterance || '').toLowerCase();
-  if (!/\b(?:is\s+(?:that|this|the email)\s+(?:correct|right)|can\s+you\s+confirm|please\s+confirm|correct\s*\?)\b/i.test(spoken)) return false;
+  if (!isContactReadbackQuestion(spoken)) return false;
+  const direct = spoken.match(/(?<![a-z0-9._%+\-@])[a-z0-9._%+\-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?![a-z0-9_%+\-@]|\.[a-z0-9-])/gi) || [];
+  if (direct.length) return direct.length === 1 && direct[0] === expected;
   const numberWords = {zero:'0',oh:'0',one:'1',two:'2',three:'3',four:'4',five:'5',six:'6',seven:'7',eight:'8',nine:'9'};
   const expanded = spoken.replace(/\b(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)\b/g,w=>numberWords[w])
-    .replace(/\s+at\s+/g,'@').replace(/\s+dot\s+/g,'.').replace(/\s+period\s+/g,'.');
+    .replace(/\s+at\s+/g,'@').replace(/\s+dot\s+/g,'.').replace(/\s+period\s+/g,'.')
+    .replace(/\s+underscore\s+/g,'_').replace(/\s+(?:dash|hyphen)\s+/g,'-').replace(/\s+plus\s+/g,'+');
   const escaped = c => c.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
   const pattern = expected.split('').map(c=>escaped(c)).join('\\s*');
   // No extra leading/trailing alphanumerics: match the *entire* email, never
   // a suffix such as 6@gmail.com or a longer address sharing its prefix.
-  return new RegExp(`(?:^|[^a-z0-9])${pattern}(?![a-z0-9])`,'i').test(expanded);
+  return new RegExp(`(?:^|[^a-z0-9._%+@-])${pattern}(?![a-z0-9_%+@-]|\\.[a-z0-9-])`,'i').test(expanded);
+}
+
+function cleanHistoricalName(value) {
+  const name = String(value || '').trim().replace(/\s+/g, ' ');
+  return name.length <= 191 && /^[\p{L}\p{M}]+(?:[ .’'\-][\p{L}\p{M}]+)*$/u.test(name) ? name : '';
+}
+
+function contactNameKey(value) {
+  return String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu,' ').trim();
+}
+
+function callerNameCandidate(text) {
+  const match = String(text || '').trim().match(/^(?:(?:no|yes|actually)[, ]+)*(?:my (?:full )?name (?:is|should be)|the (?:appointment |booking )?name (?:is|should be)|use the name)\s+(.+)$/i);
+  if (!match) return '';
+  const candidate = cleanHistoricalName(match[1].replace(/[.!?]+$/, ''));
+  return candidate && candidate.split(' ').length <= 5 && !/\b(?:and|but|please|would|want|need|email|phone|book|schedule|address|calling)\b/i.test(candidate) ? candidate : '';
+}
+
+function requestsHistoryNameChange(text) {
+  const t = normalizedText(text);
+  if (/\b(?:don'?t|do not|never)\b.{0,30}\b(?:change|update|correct|replace)\b/.test(t)) return false;
+  return /\b(?:change|update|correct|replace|switch)\b.{0,25}\bname\b|\bname\b.{0,20}\b(?:wrong|incorrect)\b/.test(t);
+}
+
+function applyHistoricalContactDefaults(state, result) {
+  state.historicalContact = null;
+  if (result?.returning_mode !== 'job' || result.verified !== true || !result.contact_defaults || typeof result.contact_defaults !== 'object') return;
+  const name = !state.historicalNameDeclined && !state.lastCallerNameCandidate && !state.customerName ? cleanHistoricalName(result.contact_defaults.name) : '';
+  const candidate = normalizedEmail(result.contact_defaults.email);
+  const validEmail = /^[a-z0-9._%+\-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(candidate) && candidate.length <= 190 && candidate.split('@')[0].length <= 64;
+  const email = !state.historicalEmailDeclined && !state.confirmedEmail && !state.customerEmail && validEmail
+    && (!state.lastCallerEmailCandidate || state.lastCallerEmailCandidate === candidate) ? candidate : '';
+  if (name || email) state.historicalContact = {name, email};
+}
+
+function historicalContactPending(state) {
+  const saved = state.historicalContact;
+  if (!saved) return null;
+  const name = !state.confirmedHistoryName && !state.customerName && !state.lastCallerNameCandidate ? saved.name : '';
+  const email = !state.confirmedEmail && !state.customerEmail && (!state.lastCallerEmailCandidate || state.lastCallerEmailCandidate === saved.email) ? saved.email : '';
+  return name || email ? { type: 'history_contact', name, email, context: 'returning_booking', prompted: false } : null;
+}
+
+function historicalContactInstruction(state) {
+  const pending = historicalContactPending(state);
+  if (!pending) return '';
+  return `Verified historical contact defaults are available (${[pending.name && 'name', pending.email && 'email'].filter(Boolean).join(' and ')}). They are NOT yet confirmed. Do not ask the caller to recite these known fields; use the returned contact_defaults as editable booking arguments, and confirm the saved fields together once when collecting booking contact details. If they were not already explicitly confirmed in a readback, Relay will require that confirmation before booking preparation. Ask only for any other missing details; honor caller corrections. Do not treat historical contact confirmation as final booking approval.`;
+}
+
+function historyReadbackInstruction(pending) {
+  const details = [pending.name && `the name ${pending.name}`, pending.email && `the email ${spokenEmail(pending.email)}`].filter(Boolean).join(' and ');
+  return `Confirm only these verified historical contact defaults. Say exactly: ${JSON.stringify(`I have ${details}. Is that still correct?`)} Then stop and wait for the caller. Speak email punctuation as words; do not guess or alter a name or address. This is not approval to submit a booking.`;
+}
+
+function historicalReadbackMatches(transcript, pending) {
+  if (!pending || !isContactReadbackQuestion(transcript)) return false;
+  const clean = contactNameKey(transcript);
+  const key = contactNameKey(pending.name);
+  // Require the complete name immediately before a readback delimiter. A
+  // different surname suffix (e.g. Smith Junior) is not the same saved name.
+  const nameMatches = !pending.name || new RegExp(`(?:^| )(?:name (?:is |as )?|have |for )?${key}(?: (?:and|email|is that|is this|are those|are both|are these|should i|can i|may i|correct|right)\\b|$)`, 'u').test(clean);
+  const emailMatches = !pending.email || emailFromAssistantConfirmation(transcript) === pending.email || readbackMatchesCallerEmail(transcript, pending.email);
+  return nameMatches && emailMatches;
 }
 
 function isAffirmativeBookingConfirmation(text) {
@@ -1388,6 +1469,13 @@ function createConnectionState(twilioWs) {
     activeEstimateServices: [],
     confirmedPhone: '',
     confirmedEmail: '',
+    confirmedHistoryName: '',
+    historicalContact: null,
+    historicalNameDeclined: false,
+    historicalEmailDeclined: false,
+    lastCallerNameCandidate: '',
+    stablePromptRequests: 0,
+    responseOverrideRequests: 0,
     bookingPhoneChoiceResolved: false,
     bookingPhoneSource: '',
     bookingPhoneChangeRequested: false,
@@ -2152,7 +2240,7 @@ function returningCallerInstruction(state) {
   const offer = hint.offer_previous_services
     ? 'If the caller wants another appointment, offer to reuse their prior services after they state the full service address.'
     : 'Do not proactively offer the prior services. Only look them up when the caller asks to repeat past work.';
-  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the street number, street name and city, plus apartment or unit when applicable. State and ZIP are not normally required. Convert clearly spoken house numbers to their exact digits without guessing. Use the existing nbb_lookup_repeat_bookings tool with the complete caller-supplied address AFTER the caller agrees to repeat prior work. If the tool asks for one missing field, ask only for that field, then combine the answer with the previously supplied address in the next lookup. Never retry an unchanged address on your own. If the opening greeting has already happened, do not restart or repeat it; apply this hint on the next relevant booking turn. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details in the conversation; only the separately configured opening greeting may contain a name. Do not treat that greeting as identity verification or reuse the name as confirmed booking contact information. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
+  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the street number, street name and city, plus apartment or unit when applicable. State and ZIP are not normally required. Convert clearly spoken house numbers to their exact digits without guessing. Use the existing nbb_lookup_repeat_bookings tool with the complete caller-supplied address AFTER the caller agrees to repeat prior work. If the tool asks for one missing field, ask only for that field, then combine the answer with the previously supplied address in the next lookup. Never retry an unchanged address on your own. If the opening greeting has already happened, do not restart or repeat it; apply this hint on the next relevant booking turn. Do not ask for or supply an address during the greeting. Before the caller verifies their service address through the history tool, never read stored addresses, names, or contact details; only the separately configured opening greeting may contain a name. That greeting is NOT identity verification or confirmed booking contact information. After successful verification, only use returned contact_defaults from that verified job, and explicitly confirm them before reuse. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
 }
 
 function pushReturningCallerHintContext(state) {
@@ -2215,8 +2303,11 @@ function dynamicVoiceResponseRules(state) {
     rules.push(`Estimate delivery locked to ${estimateDeliveryLabel(state.estimateDeliveryPreference)}; do not re-ask unless caller changes it.`);
   }
   if (state.confirmedEmail) {
-    rules.push(`Confirmed email: ${JSON.stringify(state.confirmedEmail)}. Reuse exactly; no repeated verification unless caller changes it.`);
+    rules.push(`Confirmed email: ${JSON.stringify(state.confirmedEmail)}. Reuse exactly; do NOT read it back again or ask whether it is correct, even after a tool result. Continue directly to the next missing item unless the caller changes it.`);
   }
+  if (state.confirmedHistoryName) rules.push(`Confirmed historical booking name: ${JSON.stringify(state.confirmedHistoryName)}. Reuse exactly without asking again unless caller changes it.`);
+  const historyContactRule = historicalContactInstruction(state);
+  if (historyContactRule) rules.push(historyContactRule);
   // Unconfirmed-email ownership is already in the immutable session prompt.
   if (state.serviceCollectionClosed) {
     rules.push('Caller finished service selection. Do not offer additional services again unless caller reopens it.');
@@ -2283,10 +2374,12 @@ function afterToolResponseInstructions(state, name, result) {
   if (name === 'nbb_lookup_repeat_bookings' && result?.returning_mode === 'job') {
     if (result?.verified === true) {
       if (Array.isArray(result.services) && result.services.length) {
-        parts.push('RETURNING JOB VERIFIED. This is the latest matching job (or latest in the caller-requested year), not a list. Do not ask the caller to select from multiple jobs or assume saved contact fields exist. State only the returned current service labels and quantities and ask whether the caller wants the same services or changes. Ask for any missing required variant/quantity if the normal service checks require it. Do not use any old price. If needs_service_details is true, explain that some prior items cannot be automatically carried over and ask what else is needed; do not invent or substitute them. Do not quote, search availability, or prepare until the caller confirms their service selections. Use normal address validation and caller-phone/contact choices; new booking only.');
+        parts.push('RETURNING JOB VERIFIED. This is the latest matching job (or latest in the caller-requested year), not a list. Do not ask the caller to select from multiple jobs. Only use any explicitly returned contact_defaults; they may be absent. State only the returned current service labels and quantities and ask whether the caller wants the same services or changes. Ask for any missing required variant/quantity if the normal service checks require it. Do not use any old price. If needs_service_details is true, explain that some prior items cannot be automatically carried over and ask what else is needed; do not invent or substitute them. Do not quote, search availability, or prepare until the caller confirms their service selections. Use normal address validation and caller-phone/contact choices; new booking only.');
       } else {
         parts.push('RETURNING ADDRESS VERIFIED, but no reusable mapped services. Welcome the caller back without naming any old service, and ask what they would like to book. Continue ordinary service collection.');
       }
+      const contactRule = historicalContactInstruction(state);
+      if (contactRule) parts.push(contactRule);
       if (typeof result.verified_input_address === 'string' && result.verified_input_address.trim()) {
         parts.push('The caller-supplied address has matched history. Use this exact returned caller-supplied input for normal nbb_validate_address when needed: ' + JSON.stringify(result.verified_input_address) + '. Do not ask for the address again unless normal address validation requires a correction or the caller changes it. Historical verification does not replace live address validation.');
       }
@@ -2351,7 +2444,7 @@ function afterToolResponseInstructions(state, name, result) {
   }
 
   if (name === 'nbb_commit_booking' && result && typeof result === 'object' && result.booking_id) {
-    parts.push(`BOOKING SUBMISSION SUCCEEDED. This response MUST close the transaction naturally. State only the status Nearby Booker returned, repeat the appointment window using the required arrival wording, explain the approval/confirmation next step if applicable, then explicitly say "You're all set", thank the caller for calling ${state.businessName || 'the business'}, and give a brief goodbye. Do not leave silence after the confirmation and do not end with "anything else?" or another open question.`);
+    parts.push(`BOOKING SUBMISSION SUCCEEDED. This response MUST close the transaction naturally. Translate the returned status into natural customer-facing language; NEVER say the words "status: pending", internal status codes, or database labels. If pending, say their request was submitted and awaits approval; do not claim the appointment is confirmed. Repeat the appointment window using the required arrival wording, explain the approval/confirmation next step if applicable, then explicitly say "You're all set", thank the caller for calling ${state.businessName || 'the business'}, and give a brief goodbye. Do not leave silence after the confirmation and do not end with "anything else?" or another open question.`);
   }
 
   if (name === 'nbb_request_callback' && result && typeof result === 'object' && result.sent) {
@@ -2392,7 +2485,8 @@ function responseAllowedByDeterministicGate(state, reason = 'normal') {
   // continuations must not race ahead or queue behind the confirmation prompt.
   if (state.pendingContactConfirmation) {
     const type = String(state.pendingContactConfirmation?.type || '');
-    if (type === 'email') return r === 'email_confirmation_required';
+    if (type === 'history_contact') return ['historical_contact_confirmation_required','historical_contact_confirmation_required_retry'].includes(r);
+    if (type === 'email') return ['email_confirmation_required','email_confirmation_required_retry'].includes(r);
     if (type === 'phone') return ['phone_confirmation_required', 'booking_phone_confirmation_required'].includes(r);
     return false;
   }
@@ -2400,7 +2494,8 @@ function responseAllowedByDeterministicGate(state, reason = 'normal') {
   // Never replay a stale protected prompt after that checkpoint has already
   // been resolved. These are deterministic state facts, not model instructions.
   if (state.serviceCollectionClosed && r === 'additional_service_check_required') return false;
-  if (state.confirmedEmail && r === 'email_confirmation_required') return false;
+  if (state.confirmedEmail && ['email_confirmation_required','email_confirmation_required_retry'].includes(r)) return false;
+  if (!state.pendingContactConfirmation && r.startsWith('historical_contact_confirmation_required')) return false;
   if (state.confirmedPhone && ['phone_confirmation_required', 'booking_phone_confirmation_required'].includes(r)) return false;
 
   return true;
@@ -2429,7 +2524,26 @@ function requestModelResponse(state, instructions = '', reason = 'normal', watch
     ? (instructions ? `${instructions} ${dynamicRules}` : dynamicRules)
     : instructions;
   const response = {};
-  if (effectiveInstructions) response.instructions = effectiveInstructions;
+  if (effectiveInstructions) {
+    const exactUtterance = /^(?:opening_greeting|tool_progress)(?:_retry)?$/.test(String(reason || ''));
+    if (STABLE_RESPONSE_PROMPT && !exactUtterance) {
+      // Appending (not replacing the instructions/tools at the start of the
+      // context) keeps the existing prefix available to the Realtime cache.
+      // Do not globally dedupe: if a legitimate continuation needs the same
+      // wording again, it must still be the latest, scoped instruction.
+      const refreshState = state.lastStableDynamicRules !== dynamicRules || (state.stablePromptRequests || 0) % 5 === 0;
+      const snapshot = refreshState && dynamicRules ? ` CURRENT RELAY STATE (until updated by later caller/tool information): ${dynamicRules}` : '';
+      if (refreshState) state.lastStableDynamicRules = dynamicRules;
+      safeSend(state.openaiWs, { type: 'conversation.item.create', item: {
+        type: 'message', role: 'system', content: [{ type: 'input_text', text:
+          `RELAY CONTINUATION — INTERNAL, NOT SPOKEN. The following continuation applies to the immediate next assistant response only; a subsequent caller turn, tool result or new continuation supersedes it. All tenant/session instructions and safety/booking rules remain active. Never replay an earlier one-turn question or progress announcement. Continue directly to the next necessary question or tool, not a standalone acknowledgement. ${instructions}${snapshot}` }]
+      }});
+      state.stablePromptRequests = (state.stablePromptRequests || 0) + 1;
+    } else {
+      response.instructions = effectiveInstructions;
+      state.responseOverrideRequests = (state.responseOverrideRequests || 0) + 1;
+    }
+  }
   state.activeResponseReason = String(reason || 'normal');
   state.pendingResponseReason = state.activeResponseReason;
   state.explicitResponseRequestedAt = Date.now();
@@ -2455,7 +2569,10 @@ function flushQueuedResponse(state) {
   if (queuedTurn !== currentTurn) return;
   if (!responseAllowedByDeterministicGate(state, reason)) return;
 
-  setTimeout(() => requestModelResponse(state, instructions, reason, reason === 'after_tool'), 50);
+  setTimeout(() => {
+    if (queuedTurn !== Number(state.callerTurn || 0) || !responseAllowedByDeterministicGate(state, reason)) return;
+    requestModelResponse(state, instructions, reason, reason === 'after_tool');
+  }, 50);
 }
 
 async function beginOpenAI(state, sessionToken) {
@@ -2786,6 +2903,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
   if (name === 'nbb_lookup_repeat_bookings') {
     delete toolArgs.returning_mode;
     delete toolArgs.greeting_supported;
+    delete toolArgs.contact_supported;
     if (state.rules?.returning_recognition_enabled) {
       if (!state.callerPhone || state.rules?.callback_only || ['reschedule','cancel'].includes(state.workflowIntent) || state.returningLookupAttempts >= 3) {
         acknowledgeFunction(state, callId, {success:false, code:'voice_returning_history_unavailable', message:'Continue ordinary booking or the requested existing appointment workflow.'});
@@ -2793,7 +2911,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
         return;
       }
       const year = Number(toolArgs.year || 0);
-      toolArgs = {address: String(toolArgs.address || '').trim().slice(0,600), returning_mode: 'job'};
+      toolArgs = {address: String(toolArgs.address || '').trim().slice(0,600), returning_mode: 'job', contact_supported: true};
       if (Number.isInteger(year) && year >= 1900 && year <= 2100) toolArgs.year = year;
       // Do not spend retries (or create duplicate prompts) on identical model tool calls.
       const key = JSON.stringify([toolArgs.address.toLowerCase().replace(/\s+/g,' '),toolArgs.year || 0]);
@@ -2940,6 +3058,11 @@ async function executeNbbTool(state, name, callId, args = {}) {
     toolArgs.address = state.customerAddress;
   }
 
+  if (['nbb_prepare_booking','nbb_send_estimate'].includes(name) && state.pendingContactConfirmation) {
+    acknowledgeFunction(state, callId, { success:false, code:'voice_waiting_for_contact_confirmation', message:'A contact readback is awaiting the caller. Do not repeat it or continue preparation until they answer.' });
+    return;
+  }
+
   if (name === 'nbb_prepare_booking') {
     // No booking preparation may infer an appointment window from a vague reply.
     // This does not alter availability, availability tools, or NBB slot validation.
@@ -2969,6 +3092,14 @@ async function executeNbbTool(state, name, callId, args = {}) {
       return;
     }
     toolArgs.customer.phone = state.confirmedPhone;
+    if (state.confirmedHistoryName) toolArgs.customer.name = state.confirmedHistoryName;
+    const historyPending = historicalContactPending(state);
+    if (historyPending) {
+      state.pendingContactConfirmation = historyPending;
+      acknowledgeFunction(state, callId, {success:false, code:'voice_historical_contact_confirmation_required', message:'Confirm the verified historical contact defaults together once. Do not prepare until the caller answers.'});
+      requestModelResponse(state, historyReadbackInstruction(historyPending), 'historical_contact_confirmation_required', true);
+      return;
+    }
   }
 
   // Precision contact fields: server-owned state is authoritative. Once a
@@ -3002,6 +3133,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
       candidateEmail = state.confirmedEmail;
       toolArgs.customer.email = state.confirmedEmail;
     } else if (usesEmail && candidateEmail) {
+      if (state.historicalEmailDeclined && state.lastCallerEmailCandidate && /^[a-z0-9._%+\-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(state.lastCallerEmailCandidate)) candidateEmail = state.lastCallerEmailCandidate;
       state.pendingContactConfirmation = { type: 'email', value: candidateEmail };
       const speech = spokenEmail(candidateEmail);
       acknowledgeFunction(state, callId, { success: false, code: 'voice_email_confirmation_required', message: 'The email address must be confirmed by the caller.' });
@@ -3128,7 +3260,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
         code: 'explicit_email_request_required',
         message: 'The caller has not recently and explicitly asked to receive an email.',
       });
-      requestModelResponse(state, 'Do not send an email yet. Ask whether the caller wants the requested information sent by email.', 'email_confirmation_required', true);
+      requestModelResponse(state, 'Do not send an email yet. Ask whether the caller wants the requested information sent by email.', 'email_delivery_permission_required', true);
       return;
     }
   }
@@ -3191,7 +3323,11 @@ async function executeNbbTool(state, name, callId, args = {}) {
   // second full-model response merely because an ordinary 15-20 second search
   // has not quite finished. A longer-running tool still gets repeat reassurance
   // every 12 seconds, with existing caller-speech/AI-playback guards intact.
-  const progressDelay = Math.max(6000, Math.min(9000, Number(state.rules?.dead_air_seconds || 7) * 1000));
+  const lastMessage = state.conversationMessages?.at(-1);
+  const alreadyAnnounced = lastMessage?.role === 'assistant' && (name === 'nbb_commit_booking'
+    ? /\b(?:submit|send|put through|process)\b/i.test(lastMessage.content || '')
+    : name === 'nbb_prepare_booking' && /\b(?:prepare|review|put (?:that|it) together|get (?:your|the) (?:appointment )?details ready)\b/i.test(lastMessage.content || ''));
+  const progressDelay = alreadyAnnounced ? 12000 : Math.max(6000, Math.min(9000, Number(state.rules?.dead_air_seconds || 7) * 1000));
   const progressInterval = 12000;
   const progressKey = callId || Symbol('nbb-tool-progress');
   let progressTimer = null;
@@ -3252,6 +3388,9 @@ async function executeNbbTool(state, name, callId, args = {}) {
       result = {returning_mode:'job', verified:false, message:'History could not be verified. Continue ordinary booking.'};
     }
     if (returningJob) {
+      applyHistoricalContactDefaults(state, result);
+      const contactRule = historicalContactInstruction(state);
+      if (contactRule) pushInternalCallContext(state, contactRule);
       if (state.returningLastLookup) {state.returningLastLookup.pending=false;state.returningLastLookup.result=result;}
       log('info','Returning caller address verification',{callSid:state.callSid,verified:result.verified===true,needs:result.verified===true?'none':String(result.needs||'no_match'),attempt:state.returningLookupAttempts,elapsedMs:Date.now()-startedAt});
     }
@@ -3651,13 +3790,34 @@ function handleOpenAIEvent(state, raw) {
       });
 
       updateWorkflowIntentFromTranscript(state, transcript);
+      if (['reschedule','cancel'].includes(state.workflowIntent) && state.pendingContactConfirmation?.type === 'history_contact') {
+        state.pendingContactConfirmation = null; state.historicalContact = null;
+        pushInternalCallContext(state, 'The caller switched to an existing appointment action. Abandon the new-booking contact checkpoint and follow the existing appointment verification workflow.');
+      }
       const offeredEmail = callerEmailCandidate(transcript);
       if (offeredEmail) state.lastCallerEmailCandidate = offeredEmail;
+      const offeredName = callerNameCandidate(transcript);
+      if (offeredName) state.lastCallerNameCandidate = offeredName;
+      const history = state.historicalContact;
+      if (history?.name && (requestsHistoryNameChange(transcript) || (offeredName && contactNameKey(offeredName) !== contactNameKey(history.name)))) {
+        history.name = ''; state.historicalNameDeclined = true;
+      }
+      if (history?.email && (requestsEmailChange(transcript) || (offeredEmail && offeredEmail !== history.email))) {
+        history.email = ''; state.historicalEmailDeclined = true;
+      }
+      if (state.confirmedHistoryName && (requestsHistoryNameChange(transcript) || (offeredName && contactNameKey(offeredName) !== contactNameKey(state.confirmedHistoryName)))) {
+        state.confirmedHistoryName = ''; state.customerName = ''; state.historicalNameDeclined = true;
+        invalidatePreparedBookingForContactChange(state);
+        pushInternalCallContext(state, 'The caller explicitly changed the booking name. Do not reuse the previously confirmed historical name; use the newly stated name or ask only for the replacement.');
+      }
       // Only explicit caller intent may revoke an already-confirmed email.
       // Model-proposed changes during prepare_booking remain overridden.
-      if (state.confirmedEmail && requestsEmailChange(transcript)) {
+      if (state.confirmedEmail && (requestsEmailChange(transcript) || (offeredEmail && offeredEmail !== state.confirmedEmail && isNegativeBookingConfirmation(transcript)))) {
         state.confirmedEmail = '';
         state.customerEmail = '';
+        state.historicalEmailDeclined = true;
+        if (state.historicalContact) state.historicalContact.email = '';
+        if (!offeredEmail) state.lastCallerEmailCandidate = '';
         if (state.pendingContactConfirmation?.type === 'email') state.pendingContactConfirmation = null;
         invalidatePreparedBookingForContactChange(state);
         pushInternalCallContext(state, 'Caller explicitly requested a corrected email. Ask for the replacement if not already provided, confirm it once, and do not reuse the previously confirmed email.');
@@ -3790,9 +3950,59 @@ function handleOpenAIEvent(state, raw) {
     }
 
     let consumedAsContactConfirmation = false;
+    if (state.pendingContactConfirmation && !state.transferInProgress) {
+      if (state.rules?.human_transfer_enabled && asksForHuman(transcript)) {
+        executeTransfer(state, 'human_request', 'deterministic_transcript_rule'); return;
+      }
+      if (state.rules?.emergency_enabled && state.rules?.emergency_action === 'transfer' && matchesTenantPriority(transcript, state.rules?.emergency_keywords || [])) {
+        executeTransfer(state, 'emergency', 'deterministic_transcript_rule'); return;
+      }
+    }
     if (state.pendingContactConfirmation) {
       const pending = state.pendingContactConfirmation;
-      if (isAffirmativeBookingConfirmation(transcript)) {
+      const replacementEmail = callerEmailCandidate(transcript);
+      const replacementName = callerNameCandidate(transcript);
+      const emailCorrection = Boolean((pending.type === 'email' || pending.type === 'history_contact') && (pending.email || pending.value) && replacementEmail && replacementEmail !== normalizedEmail(pending.email || pending.value));
+      const nameCorrection = Boolean(pending.type === 'history_contact' && pending.name && replacementName && contactNameKey(replacementName) !== contactNameKey(pending.name));
+      const historyCorrection = pending.type === 'history_contact' && (requestsEmailChange(transcript) || requestsHistoryNameChange(transcript));
+      if (pending.type === 'history_contact') {
+        consumedAsContactConfirmation = true;
+        if (isAffirmativeBookingConfirmation(transcript) && !emailCorrection && !nameCorrection && !historyCorrection && pending.prompted) {
+          if (pending.name) { state.customerName = pending.name; state.confirmedHistoryName = pending.name; }
+          if (pending.email) { state.customerEmail = pending.email; state.confirmedEmail = pending.email; }
+          state.conversationCheckpointCounts.contact_confirmed += 1;
+          state.pendingContactConfirmation = null;
+          invalidatePreparedBookingForContactChange(state);
+          pushInternalCallContext(state, `The caller explicitly confirmed the verified historical booking contact fields ${[pending.name && 'name', pending.email && 'email'].filter(Boolean).join(' and ')}. ${customerContinuityInstruction(state)} Do not read confirmed contact details back again. This was NOT final booking approval.`);
+          queueDeterministicContinuation(state, 'The saved contact details are confirmed. Do not reconfirm them. Continue immediately with the next missing booking field or prepare the booking if all details are ready. No standalone acknowledgement.', 'historical_contact_confirmed_continue');
+          return;
+        }
+        if (isNegativeBookingConfirmation(transcript) || emailCorrection || nameCorrection || historyCorrection) {
+          state.pendingContactConfirmation = null;
+          // A rejection never silently confirms any saved field. Keep only an
+          // explicitly unaffected field as an unconfirmed candidate, otherwise
+          // require caller-provided contact details rather than guessing.
+          const onlyEmail = pending.email && (emailCorrection || requestsEmailChange(transcript)) && !nameCorrection && !requestsHistoryNameChange(transcript);
+          const onlyName = pending.name && (nameCorrection || requestsHistoryNameChange(transcript)) && !emailCorrection && !requestsEmailChange(transcript);
+          if (pending.name && !onlyEmail) { state.historicalNameDeclined = true; if (state.historicalContact) state.historicalContact.name = ''; }
+          if (pending.email && !onlyName) { state.historicalEmailDeclined = true; if (state.historicalContact) state.historicalContact.email = ''; if (!replacementEmail) state.lastCallerEmailCandidate = ''; }
+          invalidatePreparedBookingForContactChange(state);
+          const ask = onlyEmail ? (replacementEmail ? 'Use the corrected email the caller just supplied and read it back once for confirmation.' : 'Ask only for the corrected email address.')
+            : onlyName ? (replacementName ? 'Use the corrected name the caller just supplied and continue with the next missing field.' : 'Ask only for the corrected name.')
+            : pending.name && pending.email ? 'Ask which saved field needs correcting, name or email. Do not reuse either rejected saved value without explicit confirmation.'
+            : pending.name ? 'Ask only for the corrected name.' : 'Ask only for the corrected email.';
+          pushInternalCallContext(state, `The caller rejected historical contact information. Do not treat the old value(s) as confirmed. ${ask}`);
+          queueDeterministicContinuation(state, ask, 'historical_contact_rejected_correct');
+          return;
+        }
+        if ((!pending.prompted && isAffirmativeBookingConfirmation(transcript)) || /\b(?:repeat|say that again|what did you say)\b/i.test(transcript)) {
+          // Do not apply a generic yes to an unread historical value.
+          queueDeterministicContinuation(state, historyReadbackInstruction(pending), 'historical_contact_confirmation_required');
+          return;
+        }
+        return;
+      }
+      if (isAffirmativeBookingConfirmation(transcript) && !emailCorrection) {
         consumedAsContactConfirmation = true;
         if (pending.type === 'email') {
           state.customerEmail = normalizedEmail(pending.value);
@@ -3819,10 +4029,24 @@ function handleOpenAIEvent(state, raw) {
             : `The caller just confirmed the ${pending.type}. It is locked. Do NOT ask them to confirm it again. Continue with the next single missing item in the current flow; if all required details are present, proceed to the appropriate Nearby Booker tool.`,
           `${pending.type}_confirmed_continue`
         );
-      } else if (isNegativeBookingConfirmation(transcript)) {
+      } else if (isNegativeBookingConfirmation(transcript) || emailCorrection) {
         consumedAsContactConfirmation = true;
         state.pendingContactConfirmation = null;
-        if (pending.type === 'email') { state.customerEmail = ''; state.confirmedEmail = ''; }
+        if (pending.type === 'email') {
+          state.customerEmail = ''; state.confirmedEmail = '';
+          state.historicalEmailDeclined = true;
+          if (state.historicalContact) state.historicalContact.email = '';
+          if (!replacementEmail) state.lastCallerEmailCandidate = '';
+          if (replacementEmail) {
+            // Caller supplied a corrected complete email in the same turn as
+            // the rejection. Do not make them dictate it all over again.
+            state.pendingContactConfirmation = {type:'email',value:replacementEmail,context:'caller_correction'};
+            invalidatePreparedBookingForContactChange(state);
+            pushInternalCallContext(state, `The caller supplied a replacement email ${JSON.stringify(replacementEmail)}; it is unconfirmed. Read it back once, using spoken punctuation.`);
+            queueDeterministicContinuation(state, `Say exactly: ${JSON.stringify(`I have ${spokenEmail(replacementEmail)}. Is that correct?`)} Then wait for the caller's confirmation.`, 'email_confirmation_required');
+            return;
+          }
+        }
         if (pending.type === 'phone') {
           state.customerPhone = '';
           state.confirmedPhone = '';
@@ -3890,7 +4114,7 @@ function handleOpenAIEvent(state, raw) {
       // A model-generated duplicate readback cannot reopen the authoritative
       // contact checkpoint. Record only a content-free diagnostic for staging;
       // never repeat the confirmation in a deterministic continuation.
-      if (state.confirmedEmail && emailFromAssistantConfirmation(transcript) === state.confirmedEmail) {
+      if (!state.awaitingBookingConfirmation && state.confirmedEmail && (emailFromAssistantConfirmation(transcript) === state.confirmedEmail || readbackMatchesCallerEmail(transcript,state.confirmedEmail))) {
         state.conversationCheckpointCounts.stale_email_repeat += 1;
         pushInternalCallContext(state, 'The email was ALREADY confirmed by the caller. Do not ask again. Continue booking preparation or the next missing required booking field.');
       }
@@ -3898,8 +4122,20 @@ function handleOpenAIEvent(state, raw) {
       // nbb_prepare_booking. Capture that exact spoken readback, so the user's
       // one affirmative answer satisfies the existing deterministic lock.
       // We do not lock it until the caller explicitly answers affirmatively.
-      if (!state.pendingContactConfirmation && !state.confirmedEmail
-          && ['booking', 'estimate'].includes(String(state.workflowIntent || ''))) {
+      if (state.pendingContactConfirmation?.type === 'history_contact' && historicalReadbackMatches(transcript, state.pendingContactConfirmation)) {
+        state.pendingContactConfirmation.prompted = true;
+      }
+      if (!state.pendingContactConfirmation && !state.awaitingBookingConfirmation && (!state.workflowIntent || state.workflowIntent === 'booking')) {
+        const pending = historicalContactPending(state);
+        if (pending && historicalReadbackMatches(transcript, pending)) {
+          pending.prompted = true;
+          state.pendingContactConfirmation = pending;
+        } else if (pending?.name && historicalReadbackMatches(transcript, {...pending, email:''}) && !/(?:\b(?:email|e-mail|at .+ dot)\b|@)/i.test(transcript)) {
+          state.pendingContactConfirmation = {...pending,email:'',prompted:true};
+        }
+      }
+      if (!state.pendingContactConfirmation && !state.confirmedEmail && !state.awaitingBookingConfirmation
+          && (['booking', 'estimate'].includes(String(state.workflowIntent || '')) || (!state.workflowIntent && (state.historicalContact || state.bookingPhoneChoiceResolved)))) {
         const parsedReadback = emailFromAssistantConfirmation(transcript);
         // Strictly match a complete readback against the caller's candidate
         // when the spoken question has unfamiliar surrounding phrasing.
@@ -4068,7 +4304,7 @@ function handleOpenAIEvent(state, raw) {
       state.bookingWrapupRetryCount += 1;
       setTimeout(() => requestModelResponse(
         state,
-        `The booking already succeeded. The previous response did not include a complete closing. Say one brief final wrap-up now: repeat the appointment status/window if useful, explicitly say "You're all set", explain that approval/confirmation will follow if applicable, thank the caller for calling ${state.businessName || 'the business'}, and say goodbye. Do not ask another question.`,
+        `The booking already succeeded. The previous response did not include a complete closing. Say one brief final wrap-up now: say the customer-facing submitted/confirmed status and appointment window if useful, never speak raw status codes or "status: pending", explicitly say "You're all set", explain that approval/confirmation will follow if applicable, thank the caller for calling ${state.businessName || 'the business'}, and say goodbye. Do not ask another question.`,
         'booking_wrapup_retry',
         true
       ), 75);
@@ -4169,7 +4405,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.58' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.59' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });
