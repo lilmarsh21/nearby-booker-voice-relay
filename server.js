@@ -2088,13 +2088,41 @@ async function lookupCallerAppointmentHint(state) {
   }
 }
 
+// Personalization is only a greeting, not verified identity or booking defaults.
+function renderReturningGreeting(state) {
+  if (!state.rules?.returning_recognition_enabled || state.rules?.callback_only || !state.returningCallerHint?.recognized) return '';
+  const data = state.returningCallerHint.greeting;
+  if (!data || typeof data.template !== 'string' || !data.template.trim() || data.template.length > 500) return '';
+  const name = value => typeof value === 'string' && value.length <= 120 && /^[\p{L}\p{M}]+(?:[ ’'\-][\p{L}\p{M}]+)*$/u.test(value) ? value : '';
+  const values = {first_name:name(data.first_name),last_name:name(data.last_name),business_name:String(state.businessName || '').trim()};
+  if (values.business_name.length > 180 || /[\x00-\x1f\x7f\[\]{}]/.test(values.business_name)) values.business_name='';
+  let valid = true;
+  const text = data.template.replace(/\[(first_name|last_name|business_name)\]|\{(first_name|last_name|business_name)\}/g, (_,a,b) => {
+    const v=values[a||b]; if (!v) valid=false; return v;
+  }).trim();
+  return valid && text && text.length <= 750 && !/[\x00-\x1f\x7f\[\]{}]/.test(text) ? text : '';
+}
+
+function selectOpeningGreeting(state) {
+  const hint = state.callerAppointmentHint;
+  let greeting = state.openingGreeting;
+  if (hint?.matchCount > 0) {
+    greeting = `${greeting} I recognize this number may be associated with an upcoming appointment or appointment request. Are you calling about an existing appointment, or can I help you with something else?`;
+  } else if (state.returningCallerHint?.recognized) {
+    const custom = renderReturningGreeting(state);
+    if (custom) greeting = custom;
+    else if (state.returningCallerHint.offer_previous_services) greeting = `${greeting} Are you looking to book another service with us, or can I help with something else?`;
+  }
+  return greeting;
+}
+
 function returningCallerInstruction(state) {
   const hint = state.returningCallerHint;
   if (!state.rules?.returning_recognition_enabled || !hint?.recognized) return '';
   const offer = hint.offer_previous_services
     ? 'If the caller wants another appointment, offer to reuse their prior services after they state the full service address.'
     : 'Do not proactively offer the prior services. Only look them up when the caller asks to repeat past work.';
-  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the full service address including city/state and unit if applicable, then use the existing nbb_lookup_repeat_bookings tool with that address, AFTER the caller agrees to repeat prior work. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
+  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the full service address including city/state and unit if applicable, then use the existing nbb_lookup_repeat_bookings tool with that address, AFTER the caller agrees to repeat prior work. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details in the conversation; only the separately configured opening greeting may contain a name. Do not treat that greeting as identity verification or reuse the name as confirmed booking contact information. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
 }
 
 function pushReturningCallerHintContext(state) {
@@ -2108,9 +2136,9 @@ function pushReturningCallerHintContext(state) {
 async function lookupReturningCallerHint(state) {
   if (!state.sessionId || !state.callerPhone || state.rules?.callback_only || !state.rules?.returning_recognition_enabled) return null;
   try {
-    const response = await proxyPost('/tool', { session_id: state.sessionId, tool_name: 'nbb_lookup_repeat_bookings', arguments: { returning_mode: 'hint' } });
+    const response = await proxyPost('/tool', { session_id: state.sessionId, tool_name: 'nbb_lookup_repeat_bookings', arguments: { returning_mode: 'hint', greeting_supported: true } });
     const result = response?.result || {};
-    state.returningCallerHint = {recognized: result.returning_mode === 'hint' && result.enabled === true && result.recognized === true, offer_previous_services: result.offer_previous_services === true};
+    state.returningCallerHint = {recognized: result.returning_mode === 'hint' && result.enabled === true && result.recognized === true, offer_previous_services: result.offer_previous_services === true, greeting: result.returning_greeting};
     if (state.returningCallerHint.recognized && !state.ended) pushReturningCallerHintContext(state);
     return state.returningCallerHint;
   } catch (error) {
@@ -2452,12 +2480,7 @@ async function beginOpenAI(state, sessionToken) {
       if (hint?.matchCount > 0) pushCallerAppointmentHintContext(state);
       if (state.returningCallerHint?.recognized) pushReturningCallerHintContext(state);
 
-      let greeting = state.openingGreeting;
-      if (hint?.matchCount > 0) {
-        greeting = `${greeting} I recognize this number may be associated with an upcoming appointment or appointment request. Are you calling about an existing appointment, or can I help you with something else?`;
-      } else if (state.returningCallerHint?.recognized && state.returningCallerHint.offer_previous_services) {
-        greeting = `${greeting} Are you looking to book another service with us, or can I help with something else?`;
-      }
+      const greeting = selectOpeningGreeting(state);
       state.openingGreetingRequested = true;
       requestModelResponse(
         state,
@@ -2710,6 +2733,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
   let returningJob = false;
   if (name === 'nbb_lookup_repeat_bookings') {
     delete toolArgs.returning_mode;
+    delete toolArgs.greeting_supported;
     if (state.rules?.returning_recognition_enabled) {
       if (!state.callerPhone || state.rules?.callback_only || ['reschedule','cancel'].includes(state.workflowIntent) || state.returningLookupAttempts >= 3) {
         acknowledgeFunction(state, callId, {success:false, code:'voice_returning_history_unavailable', message:'Continue ordinary booking or the requested existing appointment workflow.'});
@@ -4068,7 +4092,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.53' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.54' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });
