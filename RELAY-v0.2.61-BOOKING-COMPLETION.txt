@@ -1,0 +1,17 @@
+NEARBY BOOKER VOICE RELAY 0.2.61 — BOOKING COMPLETION
+Base: 0.2.60 TARGETED CONVERSATION PROXY UNCHANGED.
+Deploy Relay only. NBB 166 and Proxy 2.55 remain unchanged.
+
+CHANGES
+- Successful nbb_commit_booking with a booking ID enters a terminal closing state. Pending and confirmed appointments are distinguished using actual booking confirmation status.
+- One final goodbye is requested; the old booking_wrapup_retry path is removed. No further caller media or new model/tool requests are processed after terminal closing begins. Existing callback, transfer and voicemail behavior is not changed.
+- Wait for the specific Twilio playback mark sent after final audio, then request actual call completion using the existing authenticated Proxy /call/hangup endpoint. Proxy 2.55 accepts the existing wire reason silence_timeout; Relay records booking-completion disposition separately.
+- If the mark is lost, a conservative timeout allows generated audio duration plus 30 seconds before requesting hangup. If Realtime fails or produces no final audio, drain queued media where possible and end the completed booking call. If Proxy hangup is unconfirmed after two attempts, release the media stream; the existing tenant fallback TwiML may run. Do not interpret that fallback as confirmed PSTN call completion.
+- Recognize the exact combined name/email alternative-question wording from the latest call; both fields must match before one affirmative answer locks them. Reject mismatched saved identities. Handle clear notes declines accompanied by a side question, retain confirmed fields and avoid asking for them again.
+- Add booking_close diagnostics to the usage summary. No new environment variables or context truncation changes.
+
+VALIDATION
+84 local simulated assertions passed, including matching and mismatched contacts, one affirmative contact lock, notes decline with side question, successful closing, failed/no-ID booking guard, cancellation of stale responses, final playback mark gating, late events, duplicate close prevention, mark timeout and Proxy failure fallback. Availability sorting, availability and business-context compaction, tool-facing result and post-tool instruction functions compared unchanged with 0.2.60. JS syntax and archive integrity checked.
+
+LIVE TEST REQUIRED
+Verify /health returns 0.2.61. Complete a real test booking, listen for a single final confirmation and verify the actual phone call disconnects. Check booking_close.generation, playback and hangup_attempts in the usage summary. A failed booking must not enter the terminal state. Tests use simulated sockets and Proxy responses; production Twilio playback, speech generation and REST call completion cannot be established by these tests. The contact readback fix covers the reproduced wording and does not guarantee all possible model-generated phrasing. Keep 0.2.60 available for rollback.

@@ -674,6 +674,7 @@ function realtimeUsageDiagnostic(state) {
     },
     stable_prompt_enabled: STABLE_RESPONSE_PROMPT,
     opening_greeting_mode: state.openingGreetingMode || 'unknown',
+    booking_close: state.bookingClosing ? { phase: state.bookingClosing.phase, generation: state.bookingClosing.generation || 'pending', playback: state.bookingClosing.playback || 'pending', audio_bytes: state.bookingClosing.audioBytes || 0, hangup_attempts: state.bookingClosing.hangupAttempts || 0 } : null,
     checkpoint_response_hold_enabled: CHECKPOINT_RESPONSE_HOLD,
     checkpoint_responses_suppressed: Number(state.checkpointResponsesSuppressed || 0),
     checkpoint_hold_timeouts: Number(state.checkpointHoldTimeouts || 0),
@@ -706,14 +707,6 @@ function mergeKnownCustomer(state, toolArgs) {
   if (!current.email && state.customerEmail) current.email = state.customerEmail;
   if (!current.address && state.customerAddress) current.address = state.customerAddress;
   return { ...toolArgs, customer: current };
-}
-
-function bookingWrapupSatisfied(text) {
-  const t = normalizedText(text);
-  if (!t) return false;
-  const allSet = t.includes('all set') || t.includes("you're set") || t.includes('you are set');
-  const goodbye = t.includes('thanks for calling') || t.includes('thank you for calling') || t.includes('have a great') || t.includes('goodbye') || t.includes('good bye');
-  return allSet && goodbye;
 }
 
 function asksForHuman(text) {
@@ -846,8 +839,12 @@ function combinedHistoricalReadbackQuestion(text) {
   return /\bare\s+[^?\n]{1,350}?\s+and\s+[^?\n]{1,350}?\s+(?:still\s+)?(?:the\s+)?(?:right|correct)\s+(?:booking\s+|appointment\s+)?contact\s+(?:details|information)\b[^?\n]{0,80}\?/i.test(String(text || ''));
 }
 
+function alternativeHistoricalReadback(text) {
+  return String(text || '').match(/\bis your name\s+([^?\n,]{1,191}?)\s+and (?:is )?your email(?: address)?\s+(?:is\s+)?([^?\n,]{1,254}?)\s*,?\s+or would you like to (?:update|change|correct) (?:either of those|either|one of those|them)\s*\?/i);
+}
+
 function isContactReadbackQuestion(text) {
-  return combinedHistoricalReadbackQuestion(text) || /\b(?:is (?:that|this|the email|the name) (?:still )?(?:correct|right)|are (?:those|these|both|they) (?:still )?(?:correct|right)|is that the (?:correct|right) (?:email|address)|can you confirm|please confirm|does that (?:sound|look) right|(?:should|can|may) I use (?:that|this|those|these|both|them))\b|\bcorrect\s*\?/i.test(String(text || ''));
+  return Boolean(alternativeHistoricalReadback(text)) || combinedHistoricalReadbackQuestion(text) || /\b(?:is (?:that|this|the email|the name) (?:still )?(?:correct|right)|are (?:those|these|both|they) (?:still )?(?:correct|right)|is that the (?:correct|right) (?:email|address)|can you confirm|please confirm|does that (?:sound|look) right|(?:should|can|may) I use (?:that|this|those|these|both|them))\b|\bcorrect\s*\?/i.test(String(text || ''));
 }
 
 function emailFromAssistantConfirmation(text) {
@@ -995,10 +992,13 @@ function historicalReadbackMatches(transcript, pending) {
   // different surname suffix (e.g. Smith Junior) is not the same saved name.
   const combined = combinedHistoricalReadbackQuestion(transcript)
     ? String(transcript).match(/\bare\s+([^?\n]{1,200}?)\s+and\s+/i) : null;
-  const nameMatches = !pending.name || (combined
+  const alternative = alternativeHistoricalReadback(transcript);
+  const nameMatches = !pending.name || (alternative ? contactNameKey(alternative[1]) === key : combined
     ? contactNameKey(combined[1].replace(/^(?:the\s+)?name\s+/i, '')) === key
     : new RegExp(`(?:^| )(?:name (?:is |as )?|have (?:the name )?|for |confirm |are |is )${key}(?: (?:and|email|is that|is this|are those|are both|are these|should i|can i|may i|correct|right)\\b|$)`, 'u').test(clean));
-  const emailMatches = !pending.email || emailFromAssistantConfirmation(transcript) === pending.email || readbackMatchesCallerEmail(transcript, pending.email);
+  const emailMatches = !pending.email || (alternative
+    ? (emailFromAssistantConfirmation(`I have ${alternative[2]}. Is that correct?`) === pending.email)
+    : emailFromAssistantConfirmation(transcript) === pending.email || readbackMatchesCallerEmail(transcript, pending.email));
   return nameMatches && emailMatches;
 }
 
@@ -1317,7 +1317,8 @@ function isBookingNotesQuestion(text) {
 
 function isBookingNotesDecline(text) {
   const t = normalizedText(text);
-  return /^(?:no|nope|nah|none|nothing|no thanks|no thank you|no notes|nothing to add|no notes thanks|i dont have any notes|i do not have any notes|thats all|that is all)$/.test(t);
+  return /^(?:no|nope|nah|none|nothing|no thanks|no thank you|no notes|nothing to add|no notes thanks|i dont have any notes|i do not have any notes|thats all|that is all)$/.test(t)
+    || /^(?:no|nope|no notes|none) (?:but )?(?:i (?:want|wanted|would like) to ask|i have (?:a|another) question|can i ask|may i ask)\b/.test(t);
 }
 
 function bookingPhoneOrNotesNextInstruction(state) {
@@ -1326,10 +1327,11 @@ function bookingPhoneOrNotesNextInstruction(state) {
     ? 'The customer name is already captured. Reuse it.'
     : saved?.name ? 'The verified historical name is available; confirm the saved contact fields together once, do not ask the caller to dictate the saved name.'
     : 'If the caller has not already given their name anywhere in this conversation, ask for it once; otherwise reuse the name they already stated. Do not invent one.';
+  const emailReminder = state.confirmedEmail ? 'The email was explicitly confirmed and is locked; never read it back or ask again unless the caller changes it.' : '';
   const notesReminder = state.rules?.ask_booking_notes && !state.bookingNotesChoiceResolved
     ? 'Then resolve the optional appointment notes once.'
     : 'Do not repeat completed appointment-notes questions.';
-  return `The booking phone is confirmed and locked; NEVER ask for or reconfirm it unless the caller explicitly changes it. ${nameReminder} ${notesReminder} Continue directly to the next missing booking detail or call the preparation tool if all details are ready. No standalone acknowledgment or narration. Preserve the separate final booking review and explicit authorization using the actual NBB tools. Do not claim the appointment is booked before successful commit, and do not stall with generic filler.`;
+  return `The booking phone is confirmed and locked; NEVER ask for or reconfirm it unless the caller explicitly changes it. ${nameReminder} ${emailReminder} ${notesReminder} Continue directly to the next missing booking detail or call the preparation tool if all details are ready. No standalone acknowledgment or narration. Preserve the separate final booking review and explicit authorization using the actual NBB tools. Do not claim the appointment is booked before successful commit, and do not stall with generic filler.`;
 }
 
 // Multiple returned appointment windows require a specific caller choice.
@@ -1546,8 +1548,7 @@ function createConnectionState(twilioWs) {
     returningLastLookup: null,
     returningCallerHintContextSent: false,
     transcriptPermissionVerified: false,
-    bookingWrapupRequired: false,
-    bookingWrapupRetryCount: 0,
+    bookingClosing: null,
     callbackWrapupRequired: false,
     callbackWrapupRetryCount: 0,
     startedAt: Date.now(),
@@ -2035,7 +2036,7 @@ function silenceHangupSeconds(state) {
 
 function armSilenceHangupFromLastActivity(state) {
   clearSilenceHangupTimer(state);
-  if (state.messageMode) return;
+  if (state.messageMode || state.bookingClosing) return;
   if (state.ended || state.silenceHangupInProgress || state.startupAudioGate || !state.lastSpokenActivityAt) return;
   if (state.callerSpeechActive || state.aiAudioActive || state.aiPlaybackPending || state.activeNbbToolCount > 0) return;
   const seconds = silenceHangupSeconds(state);
@@ -2051,6 +2052,7 @@ function markSpokenActivity(state, keepPaused = false) {
 }
 
 async function executeSilenceHangup(state) {
+  if (state.bookingClosing) return;
   if (state.ended || state.silenceHangupInProgress || state.callerSpeechActive || state.aiAudioActive || state.aiPlaybackPending || state.activeNbbToolCount > 0) {
     armSilenceHangupFromLastActivity(state);
     return;
@@ -2104,6 +2106,12 @@ function handleTwilioPlaybackMark(state, name) {
   const sentAt = state.playbackMarkStartedAt?.get(markName);
   if (sentAt) recordVoiceLatency(state, 'twilio_mark_roundtrip', Date.now() - sentAt);
   state.playbackMarkStartedAt?.delete(markName);
+  if (state.bookingClosing?.phase === 'draining' && markName === state.bookingClosing.markName) {
+    state.bookingClosing.playback = 'mark_confirmed';
+    state.aiPlaybackPending = false;
+    void endCompletedBookingCall(state);
+    return true;
+  }
   if (state.pendingPlaybackMarks.size > 0) return true;
 
   // Twilio returns this mark only after all outbound media queued before it has
@@ -2119,6 +2127,165 @@ function handleTwilioPlaybackMark(state, name) {
   }
   armSilenceHangupFromLastActivity(state);
   return true;
+}
+
+// A real commit is the only entry point. Closing is terminal, not a new
+// conversational checkpoint. No caller audio, tool calls, retries, or speculative
+// responses can restart the booking once the commit succeeds.
+function bookingClosingText(state, result) {
+  const c = result?.confirmation || {};
+  const status = String(c.status || '').toLowerCase();
+  const confirmed = status === 'confirmed';
+  const pending = status === 'pending' || status === 'pending_approval';
+  const date = String(c.date || '');
+  const dateLabel = /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date + 'T12:00:00Z'))
+    ? new Intl.DateTimeFormat('en-US', {month:'long',day:'numeric',timeZone:'UTC'}).format(new Date(date + 'T12:00:00Z')) : '';
+  const window = String(state.rules?.show_arrival_time ? (c.spoken_window || '') : (c.formatted_time || '')).trim();
+  const when = [dateLabel && `for ${dateLabel}`, window && `with ${state.rules?.show_arrival_time ? 'an ' : 'a time of '}${window}`].filter(Boolean).join(' ');
+  const statusText = confirmed ? 'Your appointment is confirmed' : 'Your appointment request has been submitted';
+  const next = pending ? ' It is awaiting approval.' : '';
+  return `${statusText}${when ? ' ' + when : ''}.${next} You're all set. Thanks for calling ${state.businessName || 'the business'}. Goodbye!`;
+}
+
+function clearBookingClosingTimer(state) {
+  if (state.bookingClosing?.timer) clearTimeout(state.bookingClosing.timer);
+  if (state.bookingClosing) state.bookingClosing.timer = null;
+}
+
+function beginCompletedBookingClosing(state, result) {
+  if (state.bookingClosing || state.ended || state.ending || state.transferInProgress || state.messageMode || !result?.booking_id || result.success === false) return false;
+  const held = discardHeldCheckpointResponse(state);
+  const heldDone = held?.events.some(e => ['response.done','response.cancelled','response.failed'].includes(e.type));
+  if (held) for (const e of held.events) if (e.type === 'response.done') captureRealtimeUsage(state, e);
+  const waitForOld = !heldDone && (state.responseActive || state.responseRequestPending);
+  state.bookingClosing = {phase:waitForOld?'waiting':'ready', text:bookingClosingText(state,result), responseId:'', audioBytes:0, playback:'pending', hangupAttempts:0, timer:null, markName:''};
+  state.checkpointTranscriptItem = null;
+  clearQueuedResponse(state);
+  clearContinuationWatchdog(state);
+  clearAutomaticBargeTimer(state);
+  clearSilenceHangupTimer(state);
+  for (const timer of state.toolProgressTimers.values()) clearTimeout(timer);
+  state.toolProgressTimers.clear();
+  if (state.maxTimer) { clearTimeout(state.maxTimer); state.maxTimer = null; }
+  // Do not clear Twilio audio: a previous audible progress phrase can drain in
+  // order before the final goodbye. Ignore/cancel unplayed model output.
+  if (waitForOld && state.openaiWs?.readyState === WebSocket.OPEN) {
+    safeSend(state.openaiWs, {type:'response.cancel'});
+    state.bookingClosing.timer = setTimeout(() => drainCompletedBookingClosing(state, 'previous_response_timeout'), 7000);
+  } else startCompletedBookingGoodbye(state);
+  return true;
+}
+
+function startCompletedBookingGoodbye(state) {
+  const c = state.bookingClosing;
+  if (!c || state.ended || state.ending || !['waiting','ready'].includes(c.phase)) return;
+  clearBookingClosingTimer(state);
+  if (state.openaiWs?.readyState !== WebSocket.OPEN) { drainCompletedBookingClosing(state, 'realtime_unavailable'); return; }
+  c.phase = 'requested';
+  state.responseActive = false;
+  state.responseRequestPending = true;
+  state.explicitResponseRequestedAt = Date.now();
+  state.pendingResponseReason = 'booking_final_goodbye';
+  // One exact, tool-free utterance. Preserve the session/model/voice. The final
+  // override is deliberately isolated from normal stable-prompt continuations.
+  state.responseOverrideRequests += 1;
+  safeSend(state.openaiWs, {type:'response.create', response:{instructions:`Speak exactly this final statement and nothing else: ${JSON.stringify(c.text)}`, tool_choice:'none'}});
+  c.timer = setTimeout(() => drainCompletedBookingClosing(state, 'generation_timeout'), 25000);
+}
+
+function drainCompletedBookingClosing(state, outcome) {
+  const c = state.bookingClosing;
+  if (!c || state.ended || state.ending || ['draining','hangup'].includes(c.phase)) return;
+  clearBookingClosingTimer(state);
+  c.phase = 'draining';
+  c.generation = outcome;
+  c.playback = 'awaiting_mark';
+  state.responseActive = false;
+  state.responseRequestPending = false;
+  state.aiAudioActive = false;
+  // A mark is ordered after EVERY queued audio frame (including prior
+  // progress). Only that exact mark can authorize the normal hangup path.
+  if (state.twilioWs?.readyState === WebSocket.OPEN && state.streamSid) {
+    c.markName = `nbb_ai_playback_${state.playbackMarkSeq + 1}`;
+    if (sendTwilioPlaybackMark(state)) {
+      // PCMU is 8 kHz, one byte per sample. Allow the entire generated audio
+      // duration plus generous slack for earlier queued audio and mark loss.
+      c.timer = setTimeout(() => { c.playback = 'mark_timeout'; void endCompletedBookingCall(state); }, Math.max(30000, Math.ceil(c.audioBytes / 8) + 30000));
+      return;
+    }
+  }
+  c.playback = 'stream_unavailable';
+  void endCompletedBookingCall(state);
+}
+
+async function endCompletedBookingCall(state) {
+  const c = state.bookingClosing;
+  if (!c || c.phase !== 'draining' || state.ended || state.ending) return;
+  clearBookingClosingTimer(state);
+  c.phase = 'hangup';
+  // Proxy 2.55 accepts only the existing wire reason "silence_timeout".
+  // It actually completes the authenticated live Twilio CallSid. Keep the
+  // Relay transcript disposition accurate and do not modify the Proxy.
+  let confirmed = false;
+  for (let attempt = 0; attempt < 2 && !state.ended && !state.ending; attempt += 1) {
+    c.hangupAttempts += 1;
+    try {
+      const r = await proxyPost('/call/hangup', {session_id:state.sessionId, reason:'silence_timeout'});
+      if (r?.hung_up === true) { confirmed = true; break; }
+    } catch (error) {
+      log('warn','Booking-complete call hangup request failed',{callSid:state.callSid,code:error?.code || 'booking_hangup_failed',attempt:attempt+1});
+    }
+  }
+  if (!state.ended && !state.ending) {
+    reportVoiceEvent(state,{kind:'diagnostic',event:'voice_booking_hangup',status:confirmed?'confirmed':'stream_fallback',diagnostic_message:`Booking closing playback: ${c.playback}; Twilio call completion ${confirmed?'confirmed':'not confirmed; releasing media stream'}.`});
+    // Release stream even if Proxy/Twilio fails. It may invoke the tenant's
+    // existing fallback TwiML; never report the PSTN hangup as confirmed then.
+    const finished = finishSession(state, confirmed?'booking_complete':'booking_hangup_unconfirmed');
+    try { if (state.twilioWs?.readyState === WebSocket.OPEN) state.twilioWs.close(1000,'Booking complete'); } catch {}
+    await finished;
+  }
+}
+
+function handleCompletedBookingRealtimeEvent(state, event) {
+  const c = state.bookingClosing;
+  if (!c || state.ended || state.ending) return;
+  const type = String(event?.type || '');
+  const id = String(event?.response_id || event?.response?.id || '');
+  const terminal = ['response.done','response.cancelled','response.failed'].includes(type);
+  if (c.phase === 'waiting') {
+    if (type === 'response.created') safeSend(state.openaiWs,{type:'response.cancel'});
+    if (terminal) {
+      if (type === 'response.done') captureRealtimeUsage(state,event);
+      if (id) state.responseReasonById.delete(id);
+      startCompletedBookingGoodbye(state);
+    }
+    return;
+  }
+  if (c.phase === 'requested' && type === 'response.created') {
+    c.phase = 'speaking'; c.responseId = id;
+    if (id) state.responseReasonById.set(id,'booking_final_goodbye');
+    state.explicitResponseStarts += 1;
+    state.responseRequestPending = false;
+    state.responseActive = true;
+    return;
+  }
+  if (c.phase !== 'speaking' || (id && c.responseId && id !== c.responseId)) {
+    // Late response completion may still carry useful billing information.
+    if (type === 'response.done') captureRealtimeUsage(state,event);
+    if (type === 'response.created') safeSend(state.openaiWs,{type:'response.cancel',...(id?{response_id:id}:{})});
+    return;
+  }
+  if (['response.output_audio.delta','response.audio.delta'].includes(type) && event.delta) {
+    c.audioBytes += Buffer.from(event.delta,'base64').length;
+    safeSend(state.twilioWs,{event:'media',streamSid:state.streamSid,media:{payload:event.delta}});
+  } else if (['response.output_audio_transcript.done','response.audio_transcript.done'].includes(type) && event.transcript && !c.transcriptReported) {
+    c.transcriptReported = true;
+    reportVoiceEvent(state,{kind:'message',role:'assistant',content:String(event.transcript),event:'voice_agent_message'});
+  } else if (terminal) {
+    if (type === 'response.done') captureRealtimeUsage(state,event);
+    if (id) state.responseReasonById.delete(id);
+    drainCompletedBookingClosing(state,c.audioBytes?'audio_queued':'no_final_audio');
+  }
 }
 
 function clearContinuationWatchdog(state) {
@@ -2544,7 +2711,7 @@ function responseAllowedByDeterministicGate(state, reason = 'normal') {
 }
 
 function requestModelResponse(state, instructions = '', reason = 'normal', watchForAudio = false) {
-  if (state.messageMode) return false;
+  if (state.messageMode || state.bookingClosing) return false;
   if (!state.openaiWs || state.openaiWs.readyState !== WebSocket.OPEN || state.ended) return false;
   if (!responseAllowedByDeterministicGate(state, reason)) {
     return false;
@@ -2723,6 +2890,10 @@ async function beginOpenAI(state, sessionToken) {
     // If Realtime dies unexpectedly, end the Media Stream so Twilio can continue
     // to the Voice-only fallback TwiML supplied by the Proxy instead of leaving
     // the caller in dead air. Intentional transfers/session shutdowns are excluded.
+    if (state.bookingClosing && !state.ended && !state.ending) {
+      drainCompletedBookingClosing(state,'realtime_closed');
+      return;
+    }
     if (!state.ended && !state.transferInProgress && state.twilioWs?.readyState === WebSocket.OPEN) {
       log('warn', 'Realtime ended unexpectedly; releasing Twilio stream to fallback', { callSid: state.callSid, code });
       try { state.twilioWs.close(1011, 'Realtime unavailable'); } catch {}
@@ -3524,8 +3695,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
       state.preparedAt = 0;
       state.bookingConfirmationAt = 0;
       state.awaitingBookingConfirmation = false;
-      state.bookingWrapupRequired = true;
-      state.bookingWrapupRetryCount = 0;
+      // Terminal close starts after the success result has been logged and acknowledged.
     }
     if (name === 'nbb_request_callback' && result?.sent) {
       state.callbackWrapupRequired = true;
@@ -3578,6 +3748,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
     const modelToolOutput = { success: true, data: modelResult };
     recordToolPayloadStats(state, name, fullToolOutput, modelToolOutput);
     acknowledgeFunction(state, callId, modelToolOutput);
+    if (name === 'nbb_commit_booking' && beginCompletedBookingClosing(state, result)) return;
     requestModelResponse(
       state,
       afterToolResponseInstructions(state, name, result),
@@ -3633,6 +3804,7 @@ async function executeNbbTool(state, name, callId, args = {}) {
 }
 
 async function handleFunctionCall(state, name, callId, args = {}) {
+  if (state.bookingClosing || state.ended || state.ending) return;
   if (state.messageMode) {
     acknowledgeFunction(state, callId, { success: false, code: 'voice_message_mode_active', message: 'Caller entered message mode.' });
     return;
@@ -3731,6 +3903,7 @@ function discardHeldCheckpointResponse(state) {
 function handleOpenAIEvent(state, raw) {
   let event;
   try { event = JSON.parse(raw.toString()); } catch { return; }
+  if (state.bookingClosing) { handleCompletedBookingRealtimeEvent(state,event); return; }
   const type = String(event?.type || '');
   const id = String(event?.response_id || event?.response?.id || '');
   if (id && state.suppressedCheckpointResponses.has(id) && type.startsWith('response.') && type !== 'response.created') {
@@ -4087,12 +4260,12 @@ function processOpenAIEvent(state, event) {
         state.pendingContactConfirmation = null;
       }
       const pendingContactType = String(state.pendingContactConfirmation?.type || '');
-      pushInternalCallContext(state, 'The caller just answered NO to optional appointment notes. Notes are resolved as NONE. This was NOT rejection of any contact value. Continue the booking and do not ask for notes again.');
+      pushInternalCallContext(state, 'The caller just answered NO to optional appointment notes. Notes are resolved as NONE. This was NOT rejection of any contact value. Continue the booking and do not ask for notes again. If the same caller turn asks an unrelated question, answer it briefly if allowed, without reopening confirmed contact fields.');
       queueDeterministicContinuation(
         state,
         pendingContactType === 'history_contact' ? historyReadbackInstruction(state.pendingContactConfirmation) : pendingContactType
           ? `The caller declined NOTES, not the ${pendingContactType}. There is a separate unconfirmed ${pendingContactType} pending. Read it back once and ask for confirmation, then continue.`
-          : bookingPhoneOrNotesNextInstruction(state),
+          : bookingPhoneOrNotesNextInstruction(state) + ' If the same caller turn included a side question, briefly answer it if allowed and continue to the booking review, without repeating any confirmed contact details.',
         pendingContactType === 'phone' ? 'booking_phone_confirmation_required'
           : pendingContactType === 'email' ? 'email_confirmation_required'
           : pendingContactType === 'history_contact' ? 'historical_contact_confirmation_required'
@@ -4287,7 +4460,7 @@ function processOpenAIEvent(state, event) {
         }
       }
       if (!state.pendingContactConfirmation && !state.confirmedEmail && !state.awaitingBookingConfirmation
-          && !(historicalContactPending(state)?.name && combinedHistoricalReadbackQuestion(transcript))
+          && !(historicalContactPending(state)?.name && (combinedHistoricalReadbackQuestion(transcript) || alternativeHistoricalReadback(transcript)))
           && (['booking', 'estimate'].includes(String(state.workflowIntent || '')) || (!state.workflowIntent && (state.historicalContact || state.bookingPhoneChoiceResolved)))) {
         const parsedReadback = emailFromAssistantConfirmation(transcript);
         // Strictly match a complete readback against the caller's candidate
@@ -4305,9 +4478,6 @@ function processOpenAIEvent(state, event) {
       if (isServiceAddressQuestion(transcript)) {
         state.addressQuestionAskedOnTurn = Number(state.callerTurn || 0);
         if (state.queuedResponseReason === 'service_collection_closed_continue') clearQueuedResponse(state);
-      }
-      if (state.bookingWrapupRequired && bookingWrapupSatisfied(transcript)) {
-        state.bookingWrapupRequired = false;
       }
       if (state.callbackWrapupRequired) {
         const t = normalizedText(transcript);
@@ -4453,16 +4623,6 @@ function processOpenAIEvent(state, event) {
       flushQueuedResponse(state);
       return;
     }
-    if (type === 'response.done' && state.bookingWrapupRequired && state.bookingWrapupRetryCount < 1) {
-      state.bookingWrapupRetryCount += 1;
-      setTimeout(() => requestModelResponse(
-        state,
-        `The booking already succeeded. The previous response did not include a complete closing. Say one brief final wrap-up now: say the customer-facing submitted/confirmed status and appointment window if useful, never speak raw status codes or "status: pending", explicitly say "You're all set", explain that approval/confirmation will follow if applicable, thank the caller for calling ${state.businessName || 'the business'}, and say goodbye. Do not ask another question.`,
-        'booking_wrapup_retry',
-        true
-      ), 75);
-      return;
-    }
     if (type === 'response.done' && state.callbackWrapupRequired && state.callbackWrapupRetryCount < 1) {
       state.callbackWrapupRetryCount += 1;
       setTimeout(() => requestModelResponse(
@@ -4498,6 +4658,7 @@ function processOpenAIEvent(state, event) {
 async function finishSession(state, disposition = 'ended') {
   if (state.ended || state.ending) return;
   state.ending = true;
+  clearBookingClosingTimer(state);
   state.checkpointTranscriptItem = null;
   const held = discardHeldCheckpointResponse(state);
   if (held) for (const event of held.events) if (event.type === 'response.done') captureRealtimeUsage(state, event);
@@ -4561,7 +4722,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.60' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.61' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });
@@ -4591,6 +4752,7 @@ wss.on('connection', (twilioWs) => {
       return;
     }
     if (msg.event === 'dtmf') {
+      if (state.bookingClosing) return;
       const digit = String(msg.dtmf?.digit || '');
       if (digit === '1' && state.rules?.leave_message_enabled) {
         await enterVoiceMessageMode(state);
@@ -4617,6 +4779,7 @@ wss.on('connection', (twilioWs) => {
       return;
     }
     if (msg.event === 'media' && msg.media?.payload) {
+      if (state.bookingClosing) return;
       // Do not let pre-greeting speech/background noise race the deterministic
       // opening. Once the first greeting audio frame is emitted, normal caller
       // audio and barge-in behavior resume immediately.
@@ -4634,7 +4797,7 @@ wss.on('connection', (twilioWs) => {
         await flushVoiceMessageTranscription(state);
         await finalizeVoiceMessage(state, 'hangup', false);
       }
-      await finishSession(state, state.transferInProgress ? 'transferred' : (state.messageMode ? 'voice_message_hangup' : 'twilio_stop'));
+      await finishSession(state, state.transferInProgress ? 'transferred' : (state.messageMode ? 'voice_message_hangup' : (state.bookingClosing?.phase === 'hangup' ? 'booking_complete' : 'twilio_stop')));
     }
   });
 
@@ -4645,7 +4808,7 @@ wss.on('connection', (twilioWs) => {
         await finalizeVoiceMessage(state, 'hangup', false);
       } catch {}
     }
-    await finishSession(state, state.transferInProgress ? 'transferred' : (state.messageMode ? 'voice_message_hangup' : 'socket_closed'));
+    await finishSession(state, state.transferInProgress ? 'transferred' : (state.messageMode ? 'voice_message_hangup' : (state.bookingClosing?.phase === 'hangup' ? 'booking_complete' : 'socket_closed')));
   });
   twilioWs.on('error', (error) => {
     log('warn', 'Twilio Media Stream socket error', { callSid: state.callSid, error: error?.message || 'socket_error' });
