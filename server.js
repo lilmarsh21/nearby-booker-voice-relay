@@ -2131,7 +2131,10 @@ function selectOpeningGreetingChoice(state) {
     if (custom) return {mode: 'personalized_returning', text: custom};
     // NBB intentionally withholds name/template data for ambiguous histories.
     // Never append the standard greeting, guess a name, or disclose a property.
-    return {mode: 'generic_returning', text: 'Welcome back!'};
+    const text = state.returningCallerHint.offer_previous_services === true
+      ? 'Welcome back! I can look up your previous services once you confirm your service address. Are you looking to schedule another appointment?'
+      : 'Welcome back! How can I help you today?';
+    return {mode: 'generic_returning', text};
   }
   return {mode: 'standard', text: original};
 }
@@ -4124,7 +4127,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.56' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.57' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });

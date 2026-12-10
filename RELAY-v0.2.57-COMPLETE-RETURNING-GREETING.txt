@@ -1,0 +1,5 @@
+Base: 0.2.56 EXCLUSIVE-RETURNING-GREETING.
+The generic returning greeting now says: Welcome back! I can look up your previous services once you confirm your service address. Are you looking to schedule another appointment?
+If proactive repeat-service offers are disabled, it says: Welcome back! How can I help you today?
+NBB 164 withholds the entire personalized template when names are ambiguous or missing. This generic fallback is relay-owned, not independently editable. Valid personalized templates still take precedence and are spoken unchanged. No original greeting appended to a returning greeting. Existing upcoming appointment priority, lookup timing, address verification, booking workflows, and all Proxy/NBB contracts unchanged. No extra API requests.
+Local verification: 12 greeting-selection scenarios (including exact selected text and opening prompt) passed; Node syntax check passed. These tests do not prove real Realtime speech delivery or end-to-end booking behavior. Test live with a shared number, unique name and new number. Deploy Relay only, keep NBB 164 and Proxy 2.55. /health reports 0.2.57. No live changes performed.
