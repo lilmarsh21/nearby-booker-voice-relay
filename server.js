@@ -1425,6 +1425,8 @@ function createConnectionState(twilioWs) {
     callerAppointmentHintContextSent: false,
     returningCallerHint: null,
     returningCallerHintPromise: null,
+    returningHintStatus: 'not_started',
+    returningRecognitionSettingStatus: 'unknown',
     returningLookupAttempts: 0,
     returningCallerHintContextSent: false,
     transcriptPermissionVerified: false,
@@ -1536,6 +1538,7 @@ function voiceConversationId(state) {
 async function refreshTranscriptPermission(state) {
   state.transcriptPermissionVerified = false;
   state.rules.returning_recognition_enabled = false;
+  state.returningRecognitionSettingStatus = 'unavailable';
 
   // Preferred path: ask the tenant NBB itself for the current Phone transcript
   // decision. This is content-free and avoids trusting a stale Proxy snapshot.
@@ -1548,6 +1551,9 @@ async function refreshTranscriptPermission(state) {
     // The tenant sends the optional recognition flag in the existing startup
     // response. Legacy NBB or failed startup checks leave recognition OFF.
     state.rules.returning_recognition_enabled = response?.result?.returning_recognition_enabled === true;
+    state.returningRecognitionSettingStatus = state.rules.returning_recognition_enabled ? 'enabled'
+      : response?.result?.returning_recognition_enabled === false ? 'disabled' : 'flag_missing_or_invalid';
+    log('info', 'Returning caller setting', {callSid: state.callSid, status: state.returningRecognitionSettingStatus, callerIdPresent: Boolean(state.callerPhone), callbackOnly: Boolean(state.rules?.callback_only)});
     const enabled = Boolean(response?.result?.enabled);
     state.rules.transcripts_enabled = enabled;
     state.transcriptPermissionVerified = true;
@@ -2103,6 +2109,17 @@ function renderReturningGreeting(state) {
   return valid && text && text.length <= 750 && !/[\x00-\x1f\x7f\[\]{}]/.test(text) ? text : '';
 }
 
+async function waitForOpeningHints(state) {
+  const pending = [];
+  if (!state.callerAppointmentHint && state.callerAppointmentHintPromise) {
+    pending.push(Promise.race([state.callerAppointmentHintPromise, wait(900)]));
+  }
+  if (state.rules?.returning_recognition_enabled && state.returningHintStatus === 'pending' && state.returningCallerHintPromise) {
+    pending.push(Promise.race([state.returningCallerHintPromise, wait(3500)]));
+  }
+  if (pending.length) await Promise.allSettled(pending);
+}
+
 function selectOpeningGreeting(state) {
   const hint = state.callerAppointmentHint;
   let greeting = state.openingGreeting;
@@ -2111,7 +2128,7 @@ function selectOpeningGreeting(state) {
   } else if (state.returningCallerHint?.recognized) {
     const custom = renderReturningGreeting(state);
     if (custom) greeting = custom;
-    else if (state.returningCallerHint.offer_previous_services) greeting = `${greeting} Are you looking to book another service with us, or can I help with something else?`;
+    else if (state.returningCallerHint.offer_previous_services) greeting = `${greeting} Welcome back! Are you looking to book another service with us, or can I help with something else?`;
   }
   return greeting;
 }
@@ -2122,7 +2139,7 @@ function returningCallerInstruction(state) {
   const offer = hint.offer_previous_services
     ? 'If the caller wants another appointment, offer to reuse their prior services after they state the full service address.'
     : 'Do not proactively offer the prior services. Only look them up when the caller asks to repeat past work.';
-  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the full service address including city/state and unit if applicable, then use the existing nbb_lookup_repeat_bookings tool with that address, AFTER the caller agrees to repeat prior work. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details in the conversation; only the separately configured opening greeting may contain a name. Do not treat that greeting as identity verification or reuse the name as confirmed booking contact information. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
+  return `RETURNING CALLER HINT: the live number may match past work; this is not verified identity. ${offer} Ask for the full service address including city/state and unit if applicable, then use the existing nbb_lookup_repeat_bookings tool with that address, AFTER the caller agrees to repeat prior work. If the opening greeting has already happened, do not restart or repeat it; apply this hint on the next relevant booking turn. Do not ask for or supply an address during the greeting. Never read out stored addresses, names, or contact details in the conversation; only the separately configured opening greeting may contain a name. Do not treat that greeting as identity verification or reuse the name as confirmed booking contact information. Give active/future appointment changes precedence when requested. Do not interrupt an unrelated question, an explicitly new service request, or an ongoing booking that already has confirmed services. A repeat of a past job is a NEW booking. If verification fails, continue ordinary booking.`;
 }
 
 function pushReturningCallerHintContext(state) {
@@ -2134,15 +2151,24 @@ function pushReturningCallerHintContext(state) {
 }
 
 async function lookupReturningCallerHint(state) {
-  if (!state.sessionId || !state.callerPhone || state.rules?.callback_only || !state.rules?.returning_recognition_enabled) return null;
+  if (!state.sessionId || !state.callerPhone || state.rules?.callback_only || !state.rules?.returning_recognition_enabled) {
+    state.returningHintStatus = !state.callerPhone ? 'no_caller_id' : state.rules?.callback_only ? 'callback_only' : 'disabled_or_unavailable';
+    log('info', 'Returning caller lookup skipped', {callSid: state.callSid, status: state.returningHintStatus});
+    return null;
+  }
+  const started = Date.now();
+  state.returningHintStatus = 'pending';
   try {
     const response = await proxyPost('/tool', { session_id: state.sessionId, tool_name: 'nbb_lookup_repeat_bookings', arguments: { returning_mode: 'hint', greeting_supported: true } });
     const result = response?.result || {};
     state.returningCallerHint = {recognized: result.returning_mode === 'hint' && result.enabled === true && result.recognized === true, offer_previous_services: result.offer_previous_services === true, greeting: result.returning_greeting};
+    state.returningHintStatus = result.returning_mode !== 'hint' ? 'unexpected_result' : result.enabled !== true ? 'tenant_disabled' : state.returningCallerHint.recognized ? 'matched' : 'no_match';
+    log('info', 'Returning caller lookup result', {callSid: state.callSid, status: state.returningHintStatus, elapsedMs: Date.now()-started, personalizedTemplateUsable: Boolean(renderReturningGreeting(state)), offerPrevious: state.returningCallerHint.offer_previous_services, openingAlreadyRequested: Boolean(state.openingGreetingRequested)});
     if (state.returningCallerHint.recognized && !state.ended) pushReturningCallerHintContext(state);
     return state.returningCallerHint;
   } catch (error) {
-    log('info', 'Returning caller hint unavailable; using ordinary booking', {callSid: state.callSid, code: error?.code || 'returning_hint_unavailable'});
+    state.returningHintStatus = 'lookup_error';
+    log('warn', 'Returning caller hint unavailable; using ordinary booking', {callSid: state.callSid, code: error?.code || 'returning_hint_unavailable', elapsedMs: Date.now()-started});
     return null;
   }
 }
@@ -2427,6 +2453,7 @@ async function beginOpenAI(state, sessionToken) {
   // flag from silently suppressing enabled Phone Agent transcripts.
   await refreshTranscriptPermission(state);
   if (state.rules.returning_recognition_enabled) state.returningCallerHintPromise = lookupReturningCallerHint(state);
+  else log('info', 'Returning caller lookup not started', {callSid: state.callSid, status: state.returningRecognitionSettingStatus});
   // Create/verify the central support transcript row for every Phone AI call.
   // reportVoiceEvent independently applies the tenant-local permission gate, so
   // an NBB copy is written only when the tenant has enabled Phone transcripts.
@@ -2466,21 +2493,18 @@ async function beginOpenAI(state, sessionToken) {
         pushInternalCallContext(state, `The verified Twilio caller number is ${state.callerPhone}. For BOOKING, do not assume this is the appointment contact number. Before preparing a booking, explicitly ask whether the caller wants to use the number they are calling from or a different number. For estimate SMS/callback behavior, continue following the existing channel-specific rules.`);
       }
 
-      // Wait only briefly for the preflight. A slow/older tenant must never hold
-      // up the opening greeting. If the result arrives later it still becomes
-      // internal context for any reschedule/cancel request during the call.
-      if ((!state.callerAppointmentHint && state.callerAppointmentHintPromise) ||
-          (state.rules?.returning_recognition_enabled && !state.returningCallerHint && state.returningCallerHintPromise)) {
-        await Promise.race([
-          Promise.allSettled([state.callerAppointmentHintPromise, state.returningCallerHintPromise]),
-          wait(900),
-        ]).catch(() => null);
-      }
+      // Allow returning history a bounded additional window only when enabled.
+      // Existing appointment-only calls retain their original 900ms budget.
+      await waitForOpeningHints(state);
       const hint = state.callerAppointmentHint;
       if (hint?.matchCount > 0) pushCallerAppointmentHintContext(state);
       if (state.returningCallerHint?.recognized) pushReturningCallerHintContext(state);
 
       const greeting = selectOpeningGreeting(state);
+      if (state.rules?.returning_recognition_enabled) {
+        const greetingMode = hint?.matchCount > 0 ? 'upcoming_appointment' : renderReturningGreeting(state) ? 'personalized_returning' : state.returningCallerHint?.recognized && state.returningCallerHint.offer_previous_services ? 'generic_returning' : 'standard';
+        log('info', 'Returning caller greeting decision', {callSid: state.callSid, lookupStatus: state.returningHintStatus, greetingMode});
+      }
       state.openingGreetingRequested = true;
       requestModelResponse(
         state,
@@ -4092,7 +4116,7 @@ async function finishSession(state, disposition = 'ended') {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.54' }));
+    res.end(JSON.stringify({ ok: true, service: 'nearby-booker-voice-relay', version: '0.2.55' }));
     return;
   }
   res.writeHead(404, { 'content-type': 'application/json' });

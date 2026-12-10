@@ -1,4 +1,4 @@
-# Nearby Booker Voice Relay v0.2.54
+# Nearby Booker Voice Relay v0.2.55
 
 This is the **standalone, isolated realtime media service** for Nearby Booker Phone AI.
 
@@ -109,4 +109,4 @@ See `RELAY-v0.2.47-VOICE-STATE-AND-COST-OBSERVABILITY.txt` for regression scope 
 
 Previous release: 0.2.53, PROXY-UNCHANGED revision. Keep Proxy 2.55 as-is. Existing installation: replace only Relay source; retain existing settings and environment. See RELAY-v0.2.53-RETURNING-CALLER.txt.
 
-Current release: 0.2.54 — editable returning-customer greeting. Requires NBB 164 for personalization; existing Proxy 2.55 remains unchanged.
+Current release: 0.2.55 — bounded returning-caller startup wait and privacy-safe recognition diagnostics. Requires NBB 164 for personalization; existing Proxy 2.55 remains unchanged.
